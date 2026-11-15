@@ -1,5 +1,6 @@
 # app/graph/nodes/extractor.py
 import asyncio
+import random
 from langchain_core.messages import HumanMessage
 from langchain_core.runnables import RunnableConfig
 
@@ -12,6 +13,13 @@ from app.core.logger import setup_app_logger
 from app.services.background_tasks.rabbitmq_publisher import publish_shadow_eval
 
 logger = setup_app_logger("CognitiveNodes")
+
+# ISS-017: Shadow eval sample rate — publish only 5% of sub-tasks to the
+# shadow eval queue. In Vòng 2 test, 100% sampling caused 471 background
+# LLM calls competing with live user traffic on the same GPU.
+# At 5% sample rate, shadow eval consumes ~24 background calls per 1000 tasks
+# (down from 471), giving the GPU breathing room for real user requests.
+_SHADOW_EVAL_SAMPLE_RATE: float = getattr(settings, "shadow_eval_sample_rate", 0.05)
 
 
 async def node_finding_extractor(state: AgentState, config: RunnableConfig = None):
@@ -73,24 +81,35 @@ async def node_finding_extractor(state: AgentState, config: RunnableConfig = Non
         token_update = {}
 
     # ─── Shadow Eval: fire-and-forget publish ───────────────────────────────
-    # Publish extracted payload to async shadow eval queue (eval.shadow).
+    # ISS-017: Publish only SHADOW_EVAL_SAMPLE_RATE % of sub-tasks (default 5%).
+    # Previously published for 100% of tasks, causing 471 background LLM calls
+    # competing with live traffic on the same GPU during Vòng 2 load test.
     # asyncio.create_task() ensures this NEVER blocks the hot-path response.
     # Failure is caught inside publish_shadow_eval and only logged — never raised.
-    tool_observations = [
-        msg.content for msg in state.get("messages", [])
-        if getattr(msg, "type", "") == "tool"
-    ]
-    asyncio.create_task(
-        publish_shadow_eval(
-            session_id=state.get("session_id", ""),
-            trace_id=state.get("langfuse_trace_id", ""),
-            objective=state.get("objective", ""),
-            executor_output=raw_summary,
-            findings=findings,
-            tool_observations=tool_observations,
-            complexity=state.get("complexity", "medium"),
+    if random.random() < _SHADOW_EVAL_SAMPLE_RATE:
+        tool_observations = [
+            msg.content for msg in state.get("messages", [])
+            if getattr(msg, "type", "") == "tool"
+        ]
+        asyncio.create_task(
+            publish_shadow_eval(
+                session_id=state.get("session_id", ""),
+                trace_id=state.get("langfuse_trace_id", ""),
+                objective=state.get("objective", ""),
+                executor_output=raw_summary,
+                findings=findings,
+                tool_observations=tool_observations,
+                complexity=state.get("complexity", "medium"),
+            )
         )
-    )
+        logger.debug(
+            f"[ShadowEval] Sampled for shadow eval (rate={_SHADOW_EVAL_SAMPLE_RATE:.0%}, "
+            f"session={state.get('session_id', '')[:8]})"
+        )
+    else:
+        logger.debug(
+            f"[ShadowEval] Skipped (not sampled, rate={_SHADOW_EVAL_SAMPLE_RATE:.0%})"
+        )
 
     return {
         "raw_executor_output": raw_summary,

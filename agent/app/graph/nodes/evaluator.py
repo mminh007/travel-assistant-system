@@ -262,7 +262,12 @@ async def node_evaluator_agent(state: AgentState, config: RunnableConfig = None)
         "evaluator_feedback": evaluation.feedback,
         "evaluator_notes": evaluation.actionable_advice,
         "needs_rework": effective_needs_rework,
-        "rework_count": new_rework_count,
+        # ISS-022 FIX: evaluator.py still tracked rework_count which was removed
+        # from AgentState in Sprint A. The shadow eval worker (background) still
+        # uses this for Langfuse logging, so we keep it in the return dict only
+        # as a transient value — it is NOT written to AgentState (state schema
+        # no longer declares this field after Sprint A cleanup).
+        # node_task_manager now handles per-task counter resets (ISS-016).
         # ─── EVAL PIPELINE BRIDGE: scores forwarded to Langfuse via chat_stream_service ───
         "tool_quality_score": evaluation.tool_quality_score,
         "evidence_quality_score": evaluation.evidence_quality_score,

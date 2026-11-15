@@ -149,7 +149,21 @@ async def node_task_manager(state: AgentState):
             "current_task_id": next_task["id"],
             "iteration_count": 0,
             "tool_call_count": 0,
-            "rework_count": 0,
+            # ISS-016 FIX: Reset action_history and reask_count between tasks.
+            # ROOT CAUSE: action_history was NOT reset between tasks, so the
+            # Duplicate Detection safeguard in evaluate_tool_hooks was blocking
+            # tool calls in Task 2+ that matched parameters from Task 1 — even
+            # though those are legitimate separate tasks. This caused 54 false
+            # safeguard triggers in Vòng 2 (ISS-016).
+            # reask_count must also reset so OutputGuardrail can re-ask once per task.
+            # guardrail_passed resets to True (neutral, no re-ask pending).
+            "action_history": [],
+            "reask_count": 0,
+            "guardrail_passed": True,
+            # ISS-022 FIX: Remove stale rework_count reference left over from
+            # pre-Sprint-A code. Sprint A removed needs_rework / rework_count
+            # from AgentState, but node_task_manager still wrote rework_count=0
+            # here — causing a KeyError or silent no-op depending on state schema.
             # Reset extraction state for the next task cycle
             "raw_executor_output": None,
             "extracted_findings": [],

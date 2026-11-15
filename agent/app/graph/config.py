@@ -8,7 +8,7 @@ from langchain_core.runnables import RunnableConfig
 from langchain_openai import ChatOpenAI
 from app.core.settings import settings
 from app.core.logger import setup_app_logger
-from app.core.concurrency import get_semaphore
+from app.core.concurrency import get_semaphore, get_node_priority
 from tenacity import retry, stop_after_attempt, wait_exponential, retry_if_exception_type
 import httpx
 import time
@@ -162,6 +162,7 @@ def get_llm_instance(tier: int, config: RunnableConfig = None, temperature: floa
             max_completion_tokens=max_tokens,
             temperature=temperature,
             streaming=True,
+            stream_usage=True,   # ISS-017: required for token usage in streaming mode
             max_retries=5,
             **extra_kwargs
         )
@@ -209,7 +210,7 @@ class TokenUsage:
     retry=retry_if_exception_type((httpx.HTTPStatusError,)),
     wait=wait_exponential(multiplier=2, min=5, max=60),
     stop=stop_after_attempt(4),
-    reraise=True
+    reraise=True,
 )
 async def invoke_llm_with_limit(
     tier: int,
@@ -218,15 +219,23 @@ async def invoke_llm_with_limit(
     config: RunnableConfig = None,
     max_tokens_override: int = None,
     node_name: str = "unknown",
+    task_index: int = 0,
 ):
     """
     Executes an LLM call subject to rate limits (retry on 429) and concurrency limits.
     Returns a tuple of (response, TokenUsage).
+
+    ISS-013: Passes node_name + task_index to get_node_priority() so the
+    PrioritySemaphore can schedule closer-to-completion nodes first (SRPT).
+    ISS-017: stream_usage=True is now set at LLM instantiation time (get_llm_instance).
     """
     tier_str = str(tier)
     start_ts = time.perf_counter()
     sem = get_semaphore(tier)
-    async with sem:
+
+    # ISS-013: Compute SRPT priority and use priority-aware acquire()
+    priority = get_node_priority(node_name, task_index)
+    async with sem.acquire(priority=priority):
         invoke_kwargs = {}
         if max_tokens_override is not None:
             invoke_kwargs["max_tokens"] = max_tokens_override

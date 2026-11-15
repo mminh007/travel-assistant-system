@@ -27,9 +27,25 @@ logger = setup_app_logger("OutputGuardrail")
 # Regex-based validator constants (GUARDRAIL_MODE=regex)
 # ───────────────────────────────────────────────────────────────
 _TRAVEL_KEYWORDS = re.compile(
+    # ISS-016 FIX: Expanded travel keyword set.
+    # ROOT CAUSE: 59 false-positive "re-ask" triggers in Vòng 2 because
+    # legitimate answers about food, landmarks, weather, and transport
+    # did not match the narrow original keyword list.
     r"(hotel|kh\u00e1ch s\u1ea1n|flight|chuy\u1ebfn bay|itinerary|l\u1ecbch tr\u00ecnh|"
     r"travel|du l\u1ecbch|tour|resort|hostel|booking|\u0111\u1eb7t ph\u00f2ng|airfare|v\u00e9 m\u00e1y bay|"
-    r"destination|\u0111i\u1ec3m \u0111\u1ebfn|check.?in|check.?out|visa|passport|luggage|accommodation)",
+    r"destination|\u0111i\u1ec3m \u0111\u1ebfn|check.?in|check.?out|visa|passport|luggage|accommodation|"
+    # \u1ea8m th\u1ef1c / cuisine
+    r"nh\u00e0 h\u00e0ng|qu\u00e1n \u0103n|\u1ea9m th\u1ef1c|b\u00fan|ph\u1edf|c\u01a1m|h\u1ea3i s\u1ea3n|qu\u00e1n|m\u00f3n \u0103n|restaurant|food|cuisine|"
+    # \u0110\u1ecba danh / landmarks
+    r"tham quan|\u0111\u1ecba danh|c\u1ea3nh quan|b\u1ea3o t\u00e0ng|\u0111\u1ec1n|ch\u00f9a|bi\u1ec3n|n\u00fai|th\u1eafng c\u1ea3nh|landmark|"
+    # Di chuy\u1ec3n / transport
+    r"xe|t\u00e0u|bus|taxi|grab|ph\u01b0\u01a1ng ti\u1ec7n|di chuy\u1ec3n|transport|train|shuttle|"
+    # Th\u1eddi ti\u1ebft / weather
+    r"th\u1eddi ti\u1ebft|nhi\u1ec7t \u0111\u1ed9|m\u01b0a|n\u1eafng|weather|climate|temperature|"
+    # Chi ph\u00ed / cost
+    r"gi\u00e1|chi ph\u00ed|ng\u00e2n s\u00e1ch|ph\u00ed|cost|price|budget|fee|"
+    # Ho\u1ea1t \u0111\u1ed9ng / activities
+    r"ho\u1ea1t \u0111\u1ed9ng|tr\u1ea3i nghi\u1ec7m|vui ch\u01a1i|l\u1eb7n|leo|ch\u00e8o|activity|experience|excursion)",
     re.IGNORECASE,
 )
 _TOXIC_PATTERNS = re.compile(
