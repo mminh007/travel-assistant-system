@@ -74,8 +74,13 @@ instance/
 .scrapy
 
 # Documentation & Bug Reports (Local only)
-docs/
-agent/docs/
+docs/evaluations/
+docs/guides/
+docs/reports/
+docs/plans/
+docs/ISSUE_TRACKER.md
+agent/docs/test_guides/
+agent/docs/reports/
 agent/bugs/
 
 # PyBuilder
