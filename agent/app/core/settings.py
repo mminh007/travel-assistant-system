@@ -154,7 +154,7 @@ class SecuritySettings(BaseSettings):
 
 class NodeTokenLimits(BaseSettings):
     model_config = SettingsConfigDict(env_file=".env", env_prefix="NODE_MAX_TOKENS_", extra="ignore")
-    input_guardrail: int = 500  # Increased from 150 to 500 to prevent JSON truncation
+    input_guardrail: int = 700  # Increased from 500 to 700 (ISS-025) to accommodate TravelSlots + new_constraints JSON
     support_agent: int = 500
     planner_agent: int = 600
     travel_react_agent: int = 1200

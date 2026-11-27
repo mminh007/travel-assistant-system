@@ -1,15 +1,35 @@
 from typing import Dict, Any, List, Literal, Optional
 from pydantic import BaseModel, Field
 
+class TravelSlots(BaseModel):
+    """Structured travel parameters accumulated incrementally across turns (O(1) context)."""
+    destination: Optional[str] = Field(default=None, description="Target travel destination city/region (e.g., 'Đà Lạt').")
+    origin_city: Optional[str] = Field(default=None, description="Departure city if specified (e.g., 'TP.HCM', 'Hà Nội').")
+    duration_days: Optional[int] = Field(default=None, description="Trip duration in days if specified (e.g., 3 for 3N2Đ).")
+    num_travelers: Optional[int] = Field(default=None, description="Number of travelers if specified (e.g., 2).")
+    budget: Optional[str] = Field(default=None, description="Total or per-person budget if specified (e.g., '10 triệu VND').")
+    transport_mode: Optional[str] = Field(default=None, description="Preferred transport or carrier (e.g., 'xe giường nằm Long Vân Limousine').")
+    accommodation_pref: Optional[str] = Field(default=None, description="Hotel/homestay preference or star rating.")
+    travel_dates: Optional[str] = Field(default=None, description="Specific travel dates or season if mentioned.")
+
+
 class InputGuardrailOutput(BaseModel):
     is_in_domain: bool = Field(description="True if the request is related to travel, flights, hotels, or travel FAQs. False otherwise.")
     intent_category: Literal["hotel_booking", "travel_faq", "itinerary_planning", "system_navigation_faq", "out_of_domain", "ambiguous"] = Field(description="The category of the user's request.")
     complexity: str = Field(description="Level of complexity: 'low', 'medium', 'high'.")
-    objective: str = Field(description="The overarching execution objective for the Planner.")
+    objective: str = Field(description="The overarching, self-contained execution objective for the Planner incorporating any known prior slots.")
     detected_language: str = Field(description="The detected language of the user's prompt (e.g., 'English', 'Vietnamese', 'Spanish').")
     rationale: str = Field(description="Internal chain-of-thought justification.")
     confidence: float = Field(default=1.0, description="Confidence score 0.0-1.0 for the intent classification.")
     ambiguity_reason: Optional[str] = Field(default=None, description="If confidence < 0.7, explain what is ambiguous.")
+    extracted_slots: Optional[TravelSlots] = Field(
+        default=None,
+        description="Only populate fields explicitly mentioned or updated in the current user message; leave unmentioned fields as null."
+    )
+    new_constraints: List[str] = Field(
+        default_factory=list,
+        description="Short travel constraints or preferences newly stated by the user (e.g., 'không thích đi thác', 'có người lớn tuổi')."
+    )
 
 class TaskItem(BaseModel):
     id: int = Field(description="Unique incremental ID for the task.")

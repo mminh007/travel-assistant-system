@@ -1,15 +1,29 @@
 # app/graph/nodes/planner.py
+import json
 from langchain_core.messages import SystemMessage, HumanMessage
 from langchain_core.runnables import RunnableConfig
 
 from app.graph.state import AgentState
 from app.graph.config import get_structured_llm, invoke_llm_with_limit
 from app.graph.schemas import PlannerOutput
-from app.graph.utils import update_token_usage
+from app.graph.utils import update_token_usage, build_compact_history
 from app.core.settings import settings
 from app.core.logger import setup_app_logger
 
 logger = setup_app_logger("CognitiveNodes")
+
+
+def _format_travel_profile_block(state: AgentState) -> str:
+    """Formats O(1) structured travel slots and constraints for downstream nodes."""
+    slots = state.get("travel_slots") or {}
+    constraints = state.get("user_constraints") or []
+    parts = []
+    if slots:
+        parts.append(f"<confirmed_travel_profile>\n{json.dumps(slots, ensure_ascii=False)}\n</confirmed_travel_profile>")
+    if constraints:
+        bullets = "\n".join(f"- {c}" for c in constraints)
+        parts.append(f"<user_constraints>\n{bullets}\n</user_constraints>")
+    return "\n\n".join(parts)
 
 
 async def node_planner_agent(state: AgentState, config: RunnableConfig = None):
@@ -21,6 +35,21 @@ async def node_planner_agent(state: AgentState, config: RunnableConfig = None):
     user_initial_prompt = state["messages"][-1].content if state["messages"] else ""
     objective = state.get("objective", user_initial_prompt)
     logger.info(f"==> [Planner] Breaking down travel request: '{user_initial_prompt[:50]}...'")
+
+    profile_block = _format_travel_profile_block(state)
+    compact_history = build_compact_history(
+        state.get("messages", []),
+        max_turns=1,
+        max_ai_chars=300,
+        max_tokens=300,
+    )
+    planner_input_parts = []
+    if profile_block:
+        planner_input_parts.append(profile_block)
+    if compact_history:
+        planner_input_parts.append(f"<recent_context>\n{compact_history}\n</recent_context>")
+    planner_input_parts.append(f"<current_user_request>\n{user_initial_prompt}\n</current_user_request>")
+    planner_human_payload = "\n\n".join(planner_input_parts)
 
     try:
         structured_planner_llm = get_structured_llm(2, PlannerOutput, config)
@@ -41,7 +70,7 @@ async def node_planner_agent(state: AgentState, config: RunnableConfig = None):
                     f"- Write all task descriptions strictly in the user's language: {state.get('detected_language', 'Vietnamese')}. Never use Chinese."
                 )
             ),
-            HumanMessage(content=user_initial_prompt)
+            HumanMessage(content=planner_human_payload)
         ], config, max_tokens_override=settings.node_limits.planner_agent, node_name="planner_agent")
 
         tasks_state = [

@@ -154,6 +154,8 @@ class ChatStreamService:
         except Exception as cache_err:
             logger_instance.warning(f"==> [StreamService] Semantic cache lookup failed: {cache_err}")
 
+        # ISS-025 NOTE: Do NOT initialize `travel_slots` or `user_constraints` here.
+        # Omitting them lets AsyncRedisSaver preserve accumulated multi-turn slots across turns.
         initial_state = {
             "messages": [HumanMessage(content=prompt)],
             "user_id": user_id,

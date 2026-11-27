@@ -18,6 +18,12 @@ class AgentState(TypedDict):
     intent_confidence: Optional[float] # Confidence score 0.0-1.0
     ambiguity_reason: Optional[str]    # Explanation if intent is ambiguous
 
+    # ─── MULTI-TURN STRUCTURED WORKING MEMORY (ISS-025: O(1) Bounded Context) ───
+    # Persisted across turns via AsyncRedisSaver (thread_id = user_id_session_id).
+    # NEVER reset these in ChatStreamService.stream() initial_state.
+    travel_slots: Optional[Dict[str, Any]]
+    user_constraints: Optional[List[str]]
+
     # ─── COST TRACKING ───
     tier1_input_tokens: Optional[int]
     tier1_output_tokens: Optional[int]
