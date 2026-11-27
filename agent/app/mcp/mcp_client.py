@@ -112,6 +112,9 @@ class DynamicMcpClientManager:
             logger.warning("[McpManager] Resetting all MCP sessions (dev hot-reload recovery)...")
             try:
                 await self.exit_stack.aclose()
+            except RuntimeError as e:
+                # anyio cancel scopes cannot be exited from a different asyncio task (common in LangGraph Studio)
+                logger.debug(f"[McpManager] Ignoring cross-task cancel scope error on reset: {e}")
             except Exception as e:
                 logger.warning(f"[McpManager] Error during exit_stack.aclose(): {e}")
             self.exit_stack = AsyncExitStack()
@@ -122,7 +125,21 @@ class DynamicMcpClientManager:
 
 
 mcp_manager = DynamicMcpClientManager()
+_active_mcp_tools_override: list | None = None
+
+
+def set_active_mcp_tools(tools: list | None) -> None:
+    """
+    ISS-023 FIX: Synchronizes MCP tools loaded by an isolated manager (e.g. DevGraph's
+    _dev_mcp_manager) into the shared lookup used by tool_registry.get_tools_by_domain().
+    Pass None to revert back to mcp_manager.langchain_tools.
+    """
+    global _active_mcp_tools_override
+    _active_mcp_tools_override = list(tools) if tools is not None else None
+
 
 def get_mcp_tools() -> list:
-    """Returns the cached list of pre-loaded tools."""
+    """Returns the cached list of active pre-loaded MCP tools."""
+    if _active_mcp_tools_override is not None:
+        return _active_mcp_tools_override
     return mcp_manager.langchain_tools

@@ -19,8 +19,11 @@ from app.graph.nodes import (
 from app.graph.nodes.output_guardrail import node_output_guardrail, route_from_output_guardrail
 from langchain_core.messages import AIMessage
 from langchain_core.messages import HumanMessage
-from app.mcp.mcp_client import get_mcp_tools, DynamicMcpClientManager
+from app.mcp.mcp_client import get_mcp_tools, set_active_mcp_tools, DynamicMcpClientManager
+from app.mcp.local_tools import LOCAL_TOOLS
+from app.graph.config import clear_bound_llm_cache
 import asyncio
+import weakref
 from app.core.logger import setup_app_logger
 from app.core.settings import settings
 from app.core.metrics import FORCED_TERMINATION_TOTAL, DUPLICATE_TOOL_CALL_TOTAL, GRAPH_ITERATIONS
@@ -28,18 +31,28 @@ from app.core.metrics import FORCED_TERMINATION_TOTAL, DUPLICATE_TOOL_CALL_TOTAL
 logger = setup_app_logger("WorkflowOrchestrator")
 
 _dev_mcp_manager: DynamicMcpClientManager | None = None
-_dev_mcp_lock: asyncio.Lock | None = None
+_dev_mcp_locks: "weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Lock]" = weakref.WeakKeyDictionary()
+_dev_fallback_lock: asyncio.Lock | None = None
 
 def _get_dev_lock() -> asyncio.Lock:
-    global _dev_mcp_lock
-    # Create the lock in the current event loop if it doesn't exist or if the event loop has changed
+    """
+    ISS-023 FIX: Python 3.10+ removed asyncio.Lock._loop, so checking
+    `getattr(_dev_mcp_lock, '_loop', None) is not loop` always created a fresh
+    Lock on every call — breaking mutual exclusion and causing concurrent DevGraph
+    resets. Key locks per running event loop via WeakKeyDictionary instead.
+    """
+    global _dev_fallback_lock
     try:
         loop = asyncio.get_running_loop()
-        if _dev_mcp_lock is None or getattr(_dev_mcp_lock, '_loop', None) is not loop:
-            _dev_mcp_lock = asyncio.Lock()
+        lock = _dev_mcp_locks.get(loop)
+        if lock is None:
+            lock = asyncio.Lock()
+            _dev_mcp_locks[loop] = lock
+        return lock
     except RuntimeError:
-        _dev_mcp_lock = asyncio.Lock()
-    return _dev_mcp_lock
+        if _dev_fallback_lock is None:
+            _dev_fallback_lock = asyncio.Lock()
+        return _dev_fallback_lock
 
 async def _get_dev_tools() -> list:
     """
@@ -49,7 +62,9 @@ async def _get_dev_tools() -> list:
     1. If there is no manager → create new and initialize.
     2. If already initialized → ping sessions to check if they are alive.
     3. If a session is dead (due to hot-reload resetting the asyncio context) → reset() and re-initialize.
-    4. Always combine with LOCAL_TOOLS (no subprocess needed).
+    4. Synchronize loaded MCP tools into mcp_client.set_active_mcp_tools() so
+       tool_registry.get_tools_by_domain() binds the exact same tools to the LLM.
+    5. Always combine with LOCAL_TOOLS (also enforced in build_workflow).
     """
     global _dev_mcp_manager
 
@@ -58,6 +73,7 @@ async def _get_dev_tools() -> list:
         if _dev_mcp_manager is None:
             _dev_mcp_manager = DynamicMcpClientManager()
 
+        did_reset = False
         # Health check if already initialized
         if _dev_mcp_manager._is_initialized and _dev_mcp_manager.sessions:
             sessions_alive = True
@@ -72,9 +88,17 @@ async def _get_dev_tools() -> list:
             if not sessions_alive:
                 logger.warning("[DevGraph] Dead MCP session detected after hot-reload. Re-initializing...")
                 await _dev_mcp_manager.reset()
+                did_reset = True
 
-    # initialize_all_servers() has its own internal lock, so it's safe to call outside _dev_mcp_lock
-    return await _dev_mcp_manager.initialize_all_servers()
+        # Keep initialization serialized inside the loop lock so concurrent Studio
+        # graph factory calls never race and spawn duplicate MCP subprocesses.
+        mcp_tools = await _dev_mcp_manager.initialize_all_servers()
+        set_active_mcp_tools(mcp_tools)
+        if did_reset:
+            clear_bound_llm_cache()
+
+        merged = {t.name: t for t in (list(mcp_tools) + list(LOCAL_TOOLS))}
+        return list(merged.values())
 
 agent_graph = None
 
@@ -175,8 +199,17 @@ def route_from_task_manager(state: AgentState) -> str:
     return "final_synthesizer"
 
 def build_workflow(mcp_tools: list):
+    # ISS-023 FIX: Always register BOTH MCP tools and LOCAL_TOOLS (deduplicated by name)
+    # in ToolNode so both DevGraph (LangGraph Studio) and Production (startup.py) can
+    # execute search_hotel_database as well as MCP tools (search_web, etc.).
+    merged_tools_by_name = {
+        t.name: t for t in (list(mcp_tools or []) + list(LOCAL_TOOLS))
+    }
+    all_tools = list(merged_tools_by_name.values())
+    logger.info(f"==> [Workflow] Building ToolNode with tools: {list(merged_tools_by_name.keys())}")
+
     # Initialize and configure the central tool interface
-    tool_node = ToolNode(mcp_tools)
+    tool_node = ToolNode(all_tools)
     workflow = StateGraph(AgentState)
 
     # Register the Master Router along with all domain-isolated specialist nodes

@@ -297,6 +297,14 @@ def _extract_api_key_from_llm(base_llm: BaseChatModel) -> str:
     return "unknown"
 
 
+def clear_bound_llm_cache() -> None:
+    """
+    ISS-023 FIX: Invalidates cached tool-bound LLMs (e.g. after DevGraph MCP reset
+    or dynamic tool reload) so agents never hold stale/empty tool schemas.
+    """
+    _BOUND_LLM_CACHE.clear()
+
+
 def get_cached_bound_llm(domain: str, base_llm: BaseChatModel) -> BaseChatModel:
     """
     Retrieves a cached, tool-bound LLM specific to the requested domain.
@@ -309,18 +317,24 @@ def get_cached_bound_llm(domain: str, base_llm: BaseChatModel) -> BaseChatModel:
     correctness hazard. The key now includes:
     - api_hash: prevents cross-tenant leakage
     - settings_fp: invalidates cache after key rotation or config changes
+    - tool_names_fp (ISS-023): prevents permanently caching an incomplete/empty tool
+      binding if invoked before MCP initialization completes.
     """
+    from app.mcp.tool_registry import get_tools_by_domain
+    domain_tools = get_tools_by_domain(domain)
+    tool_names_fp = ",".join(sorted(t.name for t in domain_tools)) or "none"
+
     model_name = getattr(base_llm, "model_name", None) or getattr(base_llm, "model", "default")
     api_key_raw = _extract_api_key_from_llm(base_llm)
     api_hash = hashlib.sha256(api_key_raw.encode()).hexdigest()[:12]
     settings_fp = _get_settings_fingerprint()
-    cache_key = f"{domain}_{model_name}_{api_hash}_{settings_fp}"
+    cache_key = f"{domain}_{model_name}_{api_hash}_{settings_fp}_{tool_names_fp}"
 
     if cache_key not in _BOUND_LLM_CACHE:
-        logger.info(f"==> [Tool Binder] Compiling and caching tools for domain: '{domain}' on {model_name}")
-        from app.mcp.tool_registry import get_tools_by_domain
-        domain_tools = get_tools_by_domain(domain)
-
+        logger.info(
+            f"==> [Tool Binder] Compiling and caching tools for domain: '{domain}' "
+            f"on {model_name} | tools=[{tool_names_fp}]"
+        )
         if domain_tools:
             _BOUND_LLM_CACHE[cache_key] = base_llm.bind_tools(domain_tools)
         else:

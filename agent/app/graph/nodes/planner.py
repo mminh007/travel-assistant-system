@@ -30,8 +30,14 @@ async def node_planner_agent(state: AgentState, config: RunnableConfig = None):
                     "You are the Travel Master Planner. Break down the user's travel request into 2-4 "
                     "concrete, sequential sub-tasks. Focus on logical progression.\n\n"
                     f"Overarching Objective: {objective}\n"
+                    "AVAILABLE SYSTEM CAPABILITIES (READ-ONLY RESEARCH & PLANNING):\n"
+                    "- `search_hotel_database`: Search internal hotel catalog (name, stars, room price/night, amenities).\n"
+                    "- `search_web`: Live web search for bus/limousine operators & fares (e.g. Long Vân Limousine), flights, attractions, ticket prices, weather, and travel times.\n\n"
                     "CRITICAL ROUTING RULES:\n"
-                    "- Only output logical travel tasks like 'Search for hotel', 'Check availability', etc.\n"
+                    "- Only output actionable research/planning sub-tasks that the system's tools can actually perform "
+                    "(e.g., 'Tra cứu giá vé & lịch chạy xe Long Vân Limousine bằng search_web', 'Tìm khách sạn phù hợp ngân sách qua search_hotel_database').\n"
+                    "- NEVER create tasks that claim to execute real bookings, seat confirmations, reservations, or payments "
+                    "(e.g. 'Đặt vé xe...', 'Đặt phòng khách sạn...').\n"
                     f"- Write all task descriptions strictly in the user's language: {state.get('detected_language', 'Vietnamese')}. Never use Chinese."
                 )
             ),
