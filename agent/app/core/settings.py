@@ -223,6 +223,10 @@ class Settings(BaseSettings):
     # classifier mode requires: pip install guardrails-ai guardrails-hub
     guardrail_mode: str = "regex"  # 'regex' | 'classifier'
 
+    # ISS-024 FIX: Declare shadow_eval_sample_rate explicitly on Settings so
+    # SHADOW_EVAL_SAMPLE_RATE in .env is honored (previously dropped by extra="ignore").
+    shadow_eval_sample_rate: float = 0.05
+
     # --- Option C: Async LLM Queue feature flag ---
     # False (default): sync semaphore path (existing behaviour, zero UX change)
     # True           : requests enqueued in RabbitMQ priority queue;

@@ -1,4 +1,6 @@
 # app/graph/nodes/synthesizer.py
+import asyncio
+import random
 import re
 from langchain_core.messages import HumanMessage, RemoveMessage
 from langchain_core.runnables import RunnableConfig
@@ -14,10 +16,13 @@ from app.core.metrics import (
 )
 from app.core.settings import settings
 from app.core.logger import setup_app_logger
+from app.services.background_tasks.rabbitmq_publisher import publish_shadow_eval
 
 logger = setup_app_logger("CognitiveNodes")
 
 FINDING_CONFIDENCE_THRESHOLD = 0.5
+_MAX_COLLECTED_OBSERVATIONS = 10
+_MAX_OBSERVATION_CHARS = 1500
 
 _URL_PATTERN = re.compile(r"https?://[^\s\)\]>\"']+")
 _TAVILY_SOURCE_PATTERN = re.compile(
@@ -81,6 +86,7 @@ async def node_final_synthesizer(state: AgentState, config: RunnableConfig = Non
     tasks = state.get("tasks", [])
 
     all_findings = []
+    all_finding_dicts = []
     all_results = []
     all_sources: list[str] = []
     seen_sources: set[str] = set()
@@ -88,6 +94,10 @@ async def node_final_synthesizer(state: AgentState, config: RunnableConfig = Non
     for t in tasks:
         if t.get("findings"):
             for f in t["findings"]:
+                if isinstance(f, dict):
+                    all_finding_dicts.append(f)
+                elif hasattr(f, "model_dump"):
+                    all_finding_dicts.append(f.model_dump())
                 stmt = f.get("statement", "") if isinstance(f, dict) else getattr(f, "statement", "")
                 evidence = f.get("evidence") if isinstance(f, dict) else getattr(f, "evidence", None)
                 confidence = f.get("confidence", 1.0) if isinstance(f, dict) else getattr(f, "confidence", 1.0)
@@ -151,6 +161,35 @@ async def node_final_synthesizer(state: AgentState, config: RunnableConfig = Non
 
     logger.info("    Process Complete. Handshake ready.\n\n")
 
+    # ─── ISS-024 FIX: Publish end-to-end Shadow Eval on final response ───
+    # Evaluates the actual final answer against MASTER OBJECTIVE with aggregated
+    # tool observations and human-readable tool call logs (once per request instead
+    # of per subtask — eliminates false DEFICIENT verdicts and cuts worker load ~4x).
+    sample_rate = getattr(settings, "shadow_eval_sample_rate", 0.05)
+    final_text_for_eval = (
+        final_response.content
+        if final_response and hasattr(final_response, "content") and isinstance(final_response.content, str)
+        else ""
+    )
+    if final_text_for_eval and random.random() < sample_rate:
+        asyncio.create_task(
+            publish_shadow_eval(
+                session_id=state.get("session_id") or "",
+                trace_id=state.get("langfuse_trace_id") or "",
+                objective=current_objective,
+                executor_output=final_text_for_eval,
+                findings=all_finding_dicts,
+                tool_observations=list(state.get("collected_tool_observations") or []),
+                complexity=complexity,
+                action_history=list(state.get("tool_call_log") or []),
+                eval_scope="final_response",
+            )
+        )
+        logger.debug(
+            f"[ShadowEval] Sampled final response for shadow eval "
+            f"(rate={sample_rate:.0%}, session={(state.get('session_id') or '')[:8]})"
+        )
+
     # Sprint A: Append disclaimer footer.
     # Since evaluation is now async (shadow eval worker), users receive responses
     # immediately. This disclaimer ensures transparency about AI-generated content.
@@ -202,6 +241,16 @@ async def node_task_manager(state: AgentState):
     current_task_messages = state["messages"][last_human_idx + 1:]
     extracted_sources = _extract_sources_from_tool_messages(current_task_messages)
 
+    # ISS-024 FIX: Preserve raw ToolMessage observations across tasks BEFORE RemoveMessage wipes them
+    new_tool_obs = [
+        str(m.content)[:_MAX_OBSERVATION_CHARS]
+        for m in current_task_messages
+        if getattr(m, "type", "") == "tool" and m.content
+    ]
+    collected_obs = (
+        list(state.get("collected_tool_observations") or []) + new_tool_obs
+    )[-_MAX_COLLECTED_OBSERVATIONS:]
+
     updated_tasks = []
     for t in tasks:
         if t["id"] == current_task_id:
@@ -235,6 +284,7 @@ async def node_task_manager(state: AgentState):
             "action_history": [],
             "reask_count": 0,
             "guardrail_passed": True,
+            "collected_tool_observations": collected_obs,
             # ISS-022 FIX: Remove stale rework_count reference left over from
             # pre-Sprint-A code. Sprint A removed needs_rework / rework_count
             # from AgentState, but node_task_manager still wrote rework_count=0
@@ -248,5 +298,6 @@ async def node_task_manager(state: AgentState):
         logger.info("    All tasks completed. Proceeding to synthesis.")
         return {
             "tasks": updated_tasks,
-            "current_task_id": None
+            "current_task_id": None,
+            "collected_tool_observations": collected_obs,
         }

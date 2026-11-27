@@ -13,9 +13,11 @@ import asyncio
 import hashlib
 import json
 import aio_pika
+from langchain_core.messages import ToolMessage
 
 from app.core.settings import settings
 from app.core.logger import setup_app_logger
+from app.core.langfuse_scores import emit_quality_scores_to_langfuse
 from app.graph.nodes.evaluator import node_fact_checker, node_evaluator_agent
 
 logger = setup_app_logger("ShadowEvalWorker")
@@ -37,19 +39,30 @@ def _should_sample_for_ragas(session_id: str, rate: float = 0.05) -> bool:
 async def process_eval_event(payload: dict) -> None:
     """
     Core evaluation pipeline for a single shadow eval payload.
-    Builds a minimal state dict and calls fact_checker + evaluator_agent.
+    Reconstructs ToolMessages, tool_observations, and human-readable action_history
+    from the RabbitMQ payload so fact_checker and evaluator_agent run with full
+    ground-truth evidence (ISS-024), then emits scores to Langfuse.
     """
     session_id = payload.get("session_id", "unknown")
-    logger.info("[ShadowEval] Processing eval event for session=%s", session_id)
+    trace_id = payload.get("trace_id", "")
+    logger.info("[ShadowEval] Processing eval event for session=%s scope=%s", session_id, payload.get("eval_scope", "final_response"))
+
+    raw_tool_obs = [str(obs) for obs in (payload.get("tool_observations") or []) if obs]
+    reconstructed_messages = [
+        ToolMessage(content=obs, tool_call_id=f"shadow_obs_{idx}")
+        for idx, obs in enumerate(raw_tool_obs)
+    ]
 
     mock_state = {
-        "messages": [],
+        "messages": reconstructed_messages,
+        "tool_observations": raw_tool_obs,
         "extracted_findings": payload.get("findings", []),
         "raw_executor_output": payload.get("executor_output", ""),
         "objective": payload.get("objective", ""),
-        "action_history": [],
+        "action_history": payload.get("action_history", []),
+        "eval_scope": payload.get("eval_scope", "final_response"),
         "rework_count": 0,
-        "langfuse_trace_id": payload.get("trace_id", ""),
+        "langfuse_trace_id": trace_id,
         "session_id": session_id,
     }
 
@@ -57,14 +70,20 @@ async def process_eval_event(payload: dict) -> None:
         fc_result = await node_fact_checker(mock_state)
         mock_state.update(fc_result)
         eval_result = await node_evaluator_agent(mock_state)
+        mock_state.update(eval_result)
+
+        fc_score = (mock_state.get("fact_check_result") or {}).get("consistency_score")
         logger.info(
-            "[ShadowEval] Done session=%s tool=%s evidence=%s citation=%s freshness=%s",
+            "[ShadowEval] Done session=%s consistency=%s tool=%s evidence=%s citation=%s freshness=%s",
             session_id,
+            fc_score,
             eval_result.get("tool_quality_score"),
             eval_result.get("evidence_quality_score"),
             eval_result.get("citation_quality_score"),
             eval_result.get("freshness_score"),
         )
+        if trace_id:
+            await emit_quality_scores_to_langfuse(trace_id, mock_state)
         # Sprint B: Ragas 5pct sampling hook
         if _should_sample_for_ragas(session_id):
             logger.info("[ShadowEval] Session %s selected for Ragas sampling (Sprint B).", session_id)

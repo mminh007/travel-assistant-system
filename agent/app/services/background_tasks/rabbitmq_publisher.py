@@ -96,11 +96,13 @@ async def publish_shadow_eval(
     findings: list,
     tool_observations: list,
     complexity: str,
+    action_history: list | None = None,
+    eval_scope: str = "final_response",
 ) -> None:
     """
     Fire-and-forget publisher for async shadow evaluation.
 
-    Called from node_finding_extractor via asyncio.create_task() — does NOT
+    Called from node_final_synthesizer via asyncio.create_task() — does NOT
     block the hot-path. If this fails, the error is logged but never raised,
     ensuring shadow eval failure is always non-fatal to the user response.
 
@@ -108,10 +110,12 @@ async def publish_shadow_eval(
         session_id:        Graph session identifier (for Langfuse correlation).
         trace_id:          Langfuse trace ID for score emission.
         objective:         User's original travel objective.
-        executor_output:   Raw executor response text (result_summary).
-        findings:          Structured findings from node_finding_extractor.
+        executor_output:   Final synthesized response text (or subtask summary).
+        findings:          Structured findings aggregated across tasks.
         tool_observations: Raw tool message contents (capped to avoid oversized payloads).
         complexity:        Query complexity tier ('low' | 'medium' | 'high').
+        action_history:    Human-readable list of executed tool calls (ISS-024).
+        eval_scope:        Evaluation scope: 'final_response' | 'subtask'.
     """
     # Skip shadow eval for low-complexity queries — not worth worker overhead.
     # Simple FAQ responses don't need fact-checking or quality scoring.
@@ -126,8 +130,10 @@ async def publish_shadow_eval(
         "objective": objective,
         "executor_output": executor_output,
         "findings": findings,
-        # Cap tool observations to avoid oversized payloads in the queue
-        "tool_observations": tool_observations[:10],
+        # Cap tool observations & call logs to avoid oversized payloads in the queue
+        "tool_observations": [str(obs)[:1500] for obs in (tool_observations or [])[:10]],
+        "action_history": list(action_history or [])[:20],
+        "eval_scope": eval_scope,
     }
 
     try:

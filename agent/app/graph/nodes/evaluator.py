@@ -69,10 +69,24 @@ def _run_deterministic_checks(findings: list) -> list[str]:
     today = date.today()
 
     for f in findings:
-        content = f.get("content", "") if isinstance(f, dict) else str(f)
+        # ISS-024 FIX: Finding schema uses 'statement' and 'evidence' (NOT 'content').
+        # Previously f.get("content", "") always evaluated to "" and silently passed.
+        if isinstance(f, dict):
+            content = " ".join(
+                str(part).strip()
+                for part in (
+                    f.get("statement", ""),
+                    f.get("evidence", "") or "",
+                    f.get("content", ""),
+                )
+                if part
+            )
+        else:
+            content = str(f)
 
-        # Check 1: Negative or zero price
-        prices = re.findall(r'([\d][\d,\.]+)\s*(?:VND|USD|đ|\$|vnđ)', content, re.IGNORECASE)
+        # Check 1: Negative or zero price (require leading whitespace/punctuation before optional '-'
+        # so ranges like '500.000 - 700.000 VND' do not false-positive as negative numbers)
+        prices = re.findall(r'(?:^|[\s:(])(-?\d[\d,\.]*)\s*(?:VND|USD|đ|\$|vnđ)', content, re.IGNORECASE)
         for price_str in prices:
             try:
                 price_val = float(price_str.replace(",", "").replace(".", ""))
@@ -106,10 +120,17 @@ async def node_fact_checker(state: AgentState, config: RunnableConfig = None):
     """
     logger.info("==> [PROCESS] FACT_CHECKER Verifying factual consistency...")
 
+    # ISS-024 FIX: Read tool_observations directly from state (populated by
+    # shadow_eval_worker) with fallback to ToolMessages in state["messages"].
     tool_observations = [
-        msg.content for msg in state["messages"]
-        if getattr(msg, "type", "") == "tool"
+        str(obs) for obs in (state.get("tool_observations") or [])
+        if obs
     ]
+    if not tool_observations:
+        tool_observations = [
+            msg.content for msg in state.get("messages", [])
+            if getattr(msg, "type", "") == "tool" and msg.content
+        ]
 
     extracted_findings = state.get("extracted_findings", [])
 
@@ -196,7 +217,16 @@ async def node_evaluator_agent(state: AgentState, config: RunnableConfig = None)
 
     findings = state.get("extracted_findings", [])
     action_history = state.get("action_history", [])
+    tool_observations = state.get("tool_observations") or [
+        msg.content for msg in state.get("messages", [])
+        if getattr(msg, "type", "") == "tool" and msg.content
+    ]
+    eval_scope = state.get("eval_scope", "final_response")
     current_rework_count = state.get("rework_count", 0)
+
+    tool_obs_str = json.dumps(tool_observations, ensure_ascii=False)
+    if len(tool_obs_str) > _MAX_EVAL_PAYLOAD_CHARS:
+        tool_obs_str = tool_obs_str[:_MAX_EVAL_PAYLOAD_CHARS] + " ...[TRUNCATED]"
 
     # ─── Fix B: Inject scoring rubric into the prompt ───
     # Replaces intuition-based scoring with explicit 1/4/7/10 anchor definitions,
@@ -204,8 +234,9 @@ async def node_evaluator_agent(state: AgentState, config: RunnableConfig = None)
     evaluation_prompt = (
         f"You are the EVALUATOR_AGENT.\n"
         f"{_SCORING_RUBRIC}\n"
+        f"EVALUATION SCOPE: {eval_scope}\n"
         f"MASTER OBJECTIVE: {objective}\n\n"
-        f"Critically analyze if the Executor fulfilled the objective.\n"
+        f"Critically analyze if the response fulfilled the objective based on the actual tool calls and observations.\n"
         f"Provide integer scores (1-10) strictly following the SCORING RUBRIC above "
         f"for tool_quality_score, evidence_quality_score, citation_quality_score, and freshness_score.\n"
         f"Expose missing data or hallucinated parameters in your feedback.\n"
@@ -213,7 +244,8 @@ async def node_evaluator_agent(state: AgentState, config: RunnableConfig = None)
         f"If no, draft a synthesis memo.\n\n"
         f"<executor_payload>\n{executor_payload}\n</executor_payload>\n\n"
         f"<extracted_findings>\n{findings}\n</extracted_findings>\n\n"
-        f"<action_history>\n{action_history}\n</action_history>"
+        f"<action_history>\n{action_history}\n</action_history>\n\n"
+        f"<tool_observations>\n{tool_obs_str}\n</tool_observations>"
     )
 
     try:

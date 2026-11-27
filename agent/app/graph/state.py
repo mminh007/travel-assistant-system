@@ -41,6 +41,9 @@ class AgentState(TypedDict):
     iteration_count: int         # Tracks graph cycles to enforce Max Iterations
     tool_call_count: int         # Tracks total tools invoked to enforce Budget Limits
     action_history: List[str]    # Records hashed tool calls to prevent Duplicate Actions
+    # ISS-024: Human-readable tool call log & aggregated observations for ShadowEval / FactChecker
+    tool_call_log: Optional[List[str]]
+    collected_tool_observations: Optional[List[str]]
     # rework_count removed in Sprint A — rework loop eliminated.
     # Evaluation is now async (shadow_eval_worker). output_guardrail allows max 1 re-ask.
 

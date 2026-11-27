@@ -24,77 +24,9 @@ from app.core.metrics import (
     NODE_DURATION_SECONDS,
     TOOL_CALL_DURATION_SECONDS,
 )
+from app.core.langfuse_scores import emit_quality_scores_to_langfuse as _emit_quality_scores_to_langfuse
 
 logger_instance = logger.setup_app_logger("ChatStreamService")
-
-
-async def _emit_quality_scores_to_langfuse(
-    trace_id: str,
-    final_state: dict,
-) -> None:
-    """Emit eval scores from agent graph to Langfuse as named scores.
-
-    This runs fire-and-forget after the graph completes. Never blocks the streaming response.
-    Scores pushed:
-      - consistency_score   (0.0 – 1.0, from fact_checker node)
-      - contradiction_count (int, from fact_checker node)
-      - tool_quality        (1-10, from evaluator_agent node)
-      - evidence_quality    (1-10, from evaluator_agent node)
-      - citation_quality    (1-10, from evaluator_agent node)
-      - freshness           (1-10, from evaluator_agent node)
-      - forced_accept       (1.0 if rework limit reached with deficient response)
-    """
-    if not settings.langfuse.public_key:
-        return
-    try:
-        from langfuse import Langfuse
-        client = Langfuse(
-            host=settings.langfuse.host,
-            public_key=settings.langfuse.public_key,
-            secret_key=settings.langfuse.secret_key,
-        )
-        fact_result = final_state.get("fact_check_result") or {}
-        if fact_result.get("consistency_score") is not None:
-            client.score(
-                trace_id=trace_id,
-                name="consistency_score",
-                value=float(fact_result["consistency_score"]),
-                data_type="NUMERIC",
-                comment=fact_result.get("verification_status", "verified"),
-            )
-        if fact_result.get("contradictions"):
-            client.score(
-                trace_id=trace_id,
-                name="contradiction_count",
-                value=float(len(fact_result["contradictions"])),
-                data_type="NUMERIC",
-            )
-        for dim, label in [
-            ("tool_quality_score", "tool_quality"),
-            ("evidence_quality_score", "evidence_quality"),
-            ("citation_quality_score", "citation_quality"),
-            ("freshness_score", "freshness"),
-        ]:
-            val = final_state.get(dim)
-            if val is not None:
-                client.score(
-                    trace_id=trace_id,
-                    name=label,
-                    value=float(val),
-                    data_type="NUMERIC",
-                )
-        if final_state.get("forced_accept"):
-            client.score(
-                trace_id=trace_id,
-                name="forced_accept",
-                value=1.0,
-                data_type="NUMERIC",
-                comment="Response was deficient but accepted due to rework limit. Requires human review.",
-            )
-        client.flush()
-        logger_instance.info("[Langfuse] Eval scores emitted successfully.")
-    except Exception as e:
-        logger_instance.warning(f"[Langfuse Score Emit] Failed: {e}")
 
 
 def _estimate_queue_wait() -> int:
@@ -202,6 +134,11 @@ class ChatStreamService:
                         secret_key=settings.langfuse.secret_key,
                     )
                     callbacks.append(langfuse_handler)
+                    # ISS-024 FIX: Propagate trace_id into initial_state so ShadowEvalWorker
+                    # can attach async evaluation scores to the exact Langfuse trace.
+                    _init_trace_id = getattr(langfuse_handler, "get_trace_id", lambda: None)()
+                    if _init_trace_id:
+                        initial_state["langfuse_trace_id"] = _init_trace_id
                 except Exception as e:
                     logger_instance.warning(f"Failed to initialize Langfuse callback: {e}")
             if getattr(settings, "LANGSMITH_API_KEY", None):

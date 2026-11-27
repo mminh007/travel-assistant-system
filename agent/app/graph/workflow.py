@@ -175,21 +175,28 @@ def evaluate_tool_hooks(state: AgentState) -> str:
 
 async def action_tracker_node(state: AgentState):
     """
-    Interceptor node that updates workflow memory (action history & counters) 
-    BEFORE executing the actual tools.
+    Interceptor node that updates workflow memory (action history, human-readable
+    tool_call_log & counters) BEFORE executing the actual tools.
     """
     last_msg = state["messages"][-1]
     action_history = state.get("action_history", [])
+    tool_call_log = list(state.get("tool_call_log") or [])
     tool_call_count = state.get("tool_call_count", 0)
 
     new_hashes = []
+    new_call_logs = []
     if hasattr(last_msg, "tool_calls"):
         for tc in last_msg.tool_calls:
             new_hashes.append(generate_tool_hash(tc['name'], tc['args']))
+            args_preview = ", ".join(
+                f"{k}={repr(v)[:60]}" for k, v in (tc.get("args") or {}).items()
+            )
+            new_call_logs.append(f"{tc['name']}({args_preview})")
             tool_call_count += 1
 
     return {
         "action_history": action_history + new_hashes,
+        "tool_call_log": (tool_call_log + new_call_logs)[-20:],
         "tool_call_count": tool_call_count
     }
 

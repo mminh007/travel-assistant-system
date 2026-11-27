@@ -91,6 +91,8 @@ async def node_planner_agent(state: AgentState, config: RunnableConfig = None):
         "iteration_count": 0,
         "tool_call_count": 0,
         "action_history": [],
+        "tool_call_log": [],
+        "collected_tool_observations": [],
         "rework_count": 0,
         **token_update
     }
@@ -115,5 +117,7 @@ async def node_direct_executor_init(state: AgentState):
         "iteration_count": 0,
         "tool_call_count": 0,
         "action_history": [],
+        "tool_call_log": [],
+        "collected_tool_observations": [],
         "rework_count": 0
     }
