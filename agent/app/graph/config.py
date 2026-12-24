@@ -8,7 +8,7 @@ from langchain_core.runnables import RunnableConfig
 from langchain_openai import ChatOpenAI
 from app.core.settings import settings
 from app.core.logger import setup_app_logger
-from app.core.concurrency import get_semaphore
+from app.core.concurrency import get_semaphore, get_node_priority
 from tenacity import retry, stop_after_attempt, wait_exponential, retry_if_exception_type
 import httpx
 import time
@@ -162,6 +162,7 @@ def get_llm_instance(tier: int, config: RunnableConfig = None, temperature: floa
             max_completion_tokens=max_tokens,
             temperature=temperature,
             streaming=True,
+            stream_usage=True,   # ISS-017: required for token usage in streaming mode
             max_retries=5,
             **extra_kwargs
         )
@@ -209,7 +210,7 @@ class TokenUsage:
     retry=retry_if_exception_type((httpx.HTTPStatusError,)),
     wait=wait_exponential(multiplier=2, min=5, max=60),
     stop=stop_after_attempt(4),
-    reraise=True
+    reraise=True,
 )
 async def invoke_llm_with_limit(
     tier: int,
@@ -218,15 +219,23 @@ async def invoke_llm_with_limit(
     config: RunnableConfig = None,
     max_tokens_override: int = None,
     node_name: str = "unknown",
+    task_index: int = 0,
 ):
     """
     Executes an LLM call subject to rate limits (retry on 429) and concurrency limits.
     Returns a tuple of (response, TokenUsage).
+
+    ISS-013: Passes node_name + task_index to get_node_priority() so the
+    PrioritySemaphore can schedule closer-to-completion nodes first (SRPT).
+    ISS-017: stream_usage=True is now set at LLM instantiation time (get_llm_instance).
     """
     tier_str = str(tier)
     start_ts = time.perf_counter()
     sem = get_semaphore(tier)
-    async with sem:
+
+    # ISS-013: Compute SRPT priority and use priority-aware acquire()
+    priority = get_node_priority(node_name, task_index)
+    async with sem.acquire(priority=priority):
         invoke_kwargs = {}
         if max_tokens_override is not None:
             invoke_kwargs["max_tokens"] = max_tokens_override
@@ -288,6 +297,14 @@ def _extract_api_key_from_llm(base_llm: BaseChatModel) -> str:
     return "unknown"
 
 
+def clear_bound_llm_cache() -> None:
+    """
+    ISS-023 FIX: Invalidates cached tool-bound LLMs (e.g. after DevGraph MCP reset
+    or dynamic tool reload) so agents never hold stale/empty tool schemas.
+    """
+    _BOUND_LLM_CACHE.clear()
+
+
 def get_cached_bound_llm(domain: str, base_llm: BaseChatModel) -> BaseChatModel:
     """
     Retrieves a cached, tool-bound LLM specific to the requested domain.
@@ -300,18 +317,24 @@ def get_cached_bound_llm(domain: str, base_llm: BaseChatModel) -> BaseChatModel:
     correctness hazard. The key now includes:
     - api_hash: prevents cross-tenant leakage
     - settings_fp: invalidates cache after key rotation or config changes
+    - tool_names_fp (ISS-023): prevents permanently caching an incomplete/empty tool
+      binding if invoked before MCP initialization completes.
     """
+    from app.mcp.tool_registry import get_tools_by_domain
+    domain_tools = get_tools_by_domain(domain)
+    tool_names_fp = ",".join(sorted(t.name for t in domain_tools)) or "none"
+
     model_name = getattr(base_llm, "model_name", None) or getattr(base_llm, "model", "default")
     api_key_raw = _extract_api_key_from_llm(base_llm)
     api_hash = hashlib.sha256(api_key_raw.encode()).hexdigest()[:12]
     settings_fp = _get_settings_fingerprint()
-    cache_key = f"{domain}_{model_name}_{api_hash}_{settings_fp}"
+    cache_key = f"{domain}_{model_name}_{api_hash}_{settings_fp}_{tool_names_fp}"
 
     if cache_key not in _BOUND_LLM_CACHE:
-        logger.info(f"==> [Tool Binder] Compiling and caching tools for domain: '{domain}' on {model_name}")
-        from app.mcp.tool_registry import get_tools_by_domain
-        domain_tools = get_tools_by_domain(domain)
-
+        logger.info(
+            f"==> [Tool Binder] Compiling and caching tools for domain: '{domain}' "
+            f"on {model_name} | tools=[{tool_names_fp}]"
+        )
         if domain_tools:
             _BOUND_LLM_CACHE[cache_key] = base_llm.bind_tools(domain_tools)
         else:

@@ -1,14 +1,18 @@
 # app/mcp/local_tools.py
+# ISS-015 FIX: Removed transform_user_query() call from search_hotel_database.
+# The ReAct agent already passes a well-formed query to the tool.
+# Calling transform_user_query here (612 times in Vòng 2 test) added unnecessary
+# LLM latency and caused incorrect translation of Vietnamese proper nouns.
 from langchain_core.tools import tool
 from app.bootstrap.container import container
-from app.services.llm.query_transformer import transform_user_query
+
 
 @tool
 async def search_hotel_database(
     query: str,
     location: str = None,
     min_stars: int = None,
-    max_price: float = None
+    max_price: float = None,
 ) -> str:
     """
     Sử dụng tool này để tìm kiếm thông tin chi tiết về khách sạn (địa chỉ, giá, loại phòng, tiện ích)
@@ -20,16 +24,17 @@ async def search_hotel_database(
         min_stars: (Tùy chọn) Số sao tối thiểu (1-5).
         max_price: (Tùy chọn) Giá tối đa mỗi đêm (VND).
     """
-    raw_query = f"{query} tại {location}" if location else query
-    optimized_query = await transform_user_query(raw_query)
+    # ISS-015: Use query directly — no transform_user_query LLM call.
+    # The calling ReAct agent already refines the query before invoking this tool.
+    search_query = f"{query} tại {location}" if location else query
 
     if not container._initialized:
         await container.initialize()
 
     # Call hotel_store directly, avoiding HybridRetriever which hardcodes user_id filter
-    dense_embedding = await container.embedding_provider.embed(optimized_query)
+    dense_embedding = await container.embedding_provider.embed(search_query)
     hotels = await container.hotel_store.hybrid_search_hotels(
-        query_text=optimized_query,
+        query_text=search_query,
         dense_embedding=dense_embedding,
         top_k=5,
         city=location,
@@ -50,6 +55,7 @@ async def search_hotel_database(
         )
 
     return "\n\n".join(lines)
+
 
 # List of local tools to be exported
 LOCAL_TOOLS = [search_hotel_database]

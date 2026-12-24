@@ -23,6 +23,8 @@ from app.bootstrap.container import container
 from app.core.helpers.asymmetric_helper import sign_data_es256
 from app.core.helpers.crypto_helper import encrypt_value, decrypt_value
 from app.services.streaming.chat_stream_service import ChatStreamService
+from app.services.job_result_store import wait_for_job
+from redis.asyncio import Redis as AsyncRedis
 
 from prometheus_client import start_http_server
 from app.core.metrics import GRPC_ACTIVE_STREAMS, GRPC_ERRORS_TOTAL
@@ -51,8 +53,32 @@ class AgentServiceServicer(chat_pb2_grpc.AgentServiceServicer):
 
         logger.info(f"==> [gRPC] Received request from User: {request.user_id}, Session: {request.session_id}, CorrelationId: {correlation_id}")
 
-        # 🚀 METRIC: Increment active stream gauge (semantic cache lookup is handled in ChatStreamService.stream)
+        # 🚀 METRIC: Increment active stream gauge
         GRPC_ACTIVE_STREAMS.inc()
+
+        # ISS-014 FIX: Register a cancel callback on the gRPC context so that
+        # when the client disconnects (timeout, network drop, user navigates away),
+        # the coroutine blocked inside PrioritySemaphore.acquire() or an MCP stdio
+        # await receives CancelledError immediately — instead of lingering for up
+        # to 60-180s until the next astream_events() tick.
+        #
+        # ROOT CAUSE: Previously is_cancelled_callback() was only polled between
+        # streaming events. While a coroutine was parked waiting for a semaphore
+        # slot or a Tavily HTTP call, no events were emitted and the check was
+        # never reached. This produced "Zombie gRPC Streams" that held a slot in
+        # GRPC_ACTIVE_STREAMS and kept the Python task alive — wasting GPU cycles.
+        current_task = asyncio.current_task()
+
+        def _on_client_disconnect(_ctx):
+            """Called by gRPC when the peer closes the stream from their side."""
+            if current_task is not None and not current_task.done():
+                current_task.cancel()
+                logger.info(
+                    f"==> [gRPC ISS-014] Client disconnected — task cancelled "
+                    f"(session={request.session_id})"
+                )
+
+        context.add_done_callback(_on_client_disconnect)
 
         try:
             chat_service = ChatStreamService(bg_tasks=self._bg_tasks)
@@ -81,6 +107,14 @@ class AgentServiceServicer(chat_pb2_grpc.AgentServiceServicer):
                     context.set_code(grpc.StatusCode.INTERNAL)
                     context.set_details(data)
 
+        except asyncio.CancelledError:
+            # ISS-014: Expected path when client disconnects mid-stream.
+            # Log at INFO level (not ERROR) — this is not an application error.
+            logger.info(
+                f"==> [gRPC ISS-014] Stream cancelled cleanly for session={request.session_id}"
+            )
+            # Do NOT re-raise: gRPC framework expects the generator to return normally.
+
         except Exception as e:
             GRPC_ERRORS_TOTAL.inc()
             logger.error(f"==> [gRPC Error] Runtime exception caught in pipeline: {str(e)}")
@@ -88,8 +122,58 @@ class AgentServiceServicer(chat_pb2_grpc.AgentServiceServicer):
             context.set_details(str(e))
 
         finally:
-            # METRIC: Decrement stream gauge upon termination
+            # METRIC: Decrement stream gauge upon termination (normal or cancelled)
             GRPC_ACTIVE_STREAMS.dec()
+
+    async def PollJobResult(
+        self,
+        request: chat_pb2.PollJobRequest,
+        context: grpc.aio.ServicerContext,
+    ):
+        """
+        Option C: Stream the result of an async LLM job back to the client.
+
+        The client calls this RPC after receiving a "queued" event (with a
+        job_id) from StreamChat when settings.use_llm_queue = True.
+
+        Behaviour:
+        - Polls Redis every 500ms for up to 120s waiting for the LLM worker
+          to write the result.
+        - Yields a single ChatResponse chunk when the job completes.
+        - Returns DEADLINE_EXCEEDED if the job is still pending after 120s.
+        - Returns INTERNAL if the worker reported an error.
+
+        Args:
+            request.job_id:  Identifier returned in the StreamChat queued event.
+            request.user_id: Used by UserOwnershipInterceptor for auth checks.
+        """
+        job_id = request.job_id
+        logger.info("==> [gRPC PollJobResult] Polling job_id=%s user=%s", job_id, request.user_id)
+
+        async with AsyncRedis.from_url(settings.redis.url) as redis:
+            result = await wait_for_job(redis, job_id, timeout=120.0)
+
+        if result is None:
+            context.set_code(grpc.StatusCode.DEADLINE_EXCEEDED)
+            context.set_details(
+                f"Job {job_id} did not complete within 120s. "
+                "The worker may be overloaded — retry shortly."
+            )
+            yield chat_pb2.ChatResponse()
+            return
+
+        if result.get("status") == "error":
+            context.set_code(grpc.StatusCode.INTERNAL)
+            context.set_details(result.get("error", "LLM worker error"))
+            yield chat_pb2.ChatResponse()
+            return
+
+        content_text = result.get("content", "")
+        logger.info(
+            "==> [gRPC PollJobResult] Done job_id=%s tokens_out=%s",
+            job_id, result.get("output_tokens", "?"),
+        )
+        yield chat_pb2.ChatResponse(chunk=content_text)
 
 from app.grpc_layer.auth_interceptor import UserOwnershipInterceptor
 

@@ -6,22 +6,24 @@ from langgraph.prebuilt import ToolNode
 import hashlib
 from app.graph.state import AgentState
 from app.graph.nodes import (
-    node_input_guardrail, 
+    node_input_guardrail,
     node_travel_react_agent,
     node_planner_agent,
     node_direct_executor_init,
-    node_evaluator_agent,
     node_final_synthesizer,
     node_task_manager,
     node_finding_extractor,
-    node_fact_checker,
     node_support_agent,
     node_clarification_agent,
 )
+from app.graph.nodes.output_guardrail import node_output_guardrail, route_from_output_guardrail
 from langchain_core.messages import AIMessage
 from langchain_core.messages import HumanMessage
-from app.mcp.mcp_client import get_mcp_tools, DynamicMcpClientManager
+from app.mcp.mcp_client import get_mcp_tools, set_active_mcp_tools, DynamicMcpClientManager
+from app.mcp.local_tools import LOCAL_TOOLS
+from app.graph.config import clear_bound_llm_cache
 import asyncio
+import weakref
 from app.core.logger import setup_app_logger
 from app.core.settings import settings
 from app.core.metrics import FORCED_TERMINATION_TOTAL, DUPLICATE_TOOL_CALL_TOTAL, GRAPH_ITERATIONS
@@ -29,18 +31,28 @@ from app.core.metrics import FORCED_TERMINATION_TOTAL, DUPLICATE_TOOL_CALL_TOTAL
 logger = setup_app_logger("WorkflowOrchestrator")
 
 _dev_mcp_manager: DynamicMcpClientManager | None = None
-_dev_mcp_lock: asyncio.Lock | None = None
+_dev_mcp_locks: "weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Lock]" = weakref.WeakKeyDictionary()
+_dev_fallback_lock: asyncio.Lock | None = None
 
 def _get_dev_lock() -> asyncio.Lock:
-    global _dev_mcp_lock
-    # Create the lock in the current event loop if it doesn't exist or if the event loop has changed
+    """
+    ISS-023 FIX: Python 3.10+ removed asyncio.Lock._loop, so checking
+    `getattr(_dev_mcp_lock, '_loop', None) is not loop` always created a fresh
+    Lock on every call — breaking mutual exclusion and causing concurrent DevGraph
+    resets. Key locks per running event loop via WeakKeyDictionary instead.
+    """
+    global _dev_fallback_lock
     try:
         loop = asyncio.get_running_loop()
-        if _dev_mcp_lock is None or getattr(_dev_mcp_lock, '_loop', None) is not loop:
-            _dev_mcp_lock = asyncio.Lock()
+        lock = _dev_mcp_locks.get(loop)
+        if lock is None:
+            lock = asyncio.Lock()
+            _dev_mcp_locks[loop] = lock
+        return lock
     except RuntimeError:
-        _dev_mcp_lock = asyncio.Lock()
-    return _dev_mcp_lock
+        if _dev_fallback_lock is None:
+            _dev_fallback_lock = asyncio.Lock()
+        return _dev_fallback_lock
 
 async def _get_dev_tools() -> list:
     """
@@ -50,7 +62,9 @@ async def _get_dev_tools() -> list:
     1. If there is no manager → create new and initialize.
     2. If already initialized → ping sessions to check if they are alive.
     3. If a session is dead (due to hot-reload resetting the asyncio context) → reset() and re-initialize.
-    4. Always combine with LOCAL_TOOLS (no subprocess needed).
+    4. Synchronize loaded MCP tools into mcp_client.set_active_mcp_tools() so
+       tool_registry.get_tools_by_domain() binds the exact same tools to the LLM.
+    5. Always combine with LOCAL_TOOLS (also enforced in build_workflow).
     """
     global _dev_mcp_manager
 
@@ -59,6 +73,7 @@ async def _get_dev_tools() -> list:
         if _dev_mcp_manager is None:
             _dev_mcp_manager = DynamicMcpClientManager()
 
+        did_reset = False
         # Health check if already initialized
         if _dev_mcp_manager._is_initialized and _dev_mcp_manager.sessions:
             sessions_alive = True
@@ -73,9 +88,17 @@ async def _get_dev_tools() -> list:
             if not sessions_alive:
                 logger.warning("[DevGraph] Dead MCP session detected after hot-reload. Re-initializing...")
                 await _dev_mcp_manager.reset()
+                did_reset = True
 
-    # initialize_all_servers() has its own internal lock, so it's safe to call outside _dev_mcp_lock
-    return await _dev_mcp_manager.initialize_all_servers()
+        # Keep initialization serialized inside the loop lock so concurrent Studio
+        # graph factory calls never race and spawn duplicate MCP subprocesses.
+        mcp_tools = await _dev_mcp_manager.initialize_all_servers()
+        set_active_mcp_tools(mcp_tools)
+        if did_reset:
+            clear_bound_llm_cache()
+
+        merged = {t.name: t for t in (list(mcp_tools) + list(LOCAL_TOOLS))}
+        return list(merged.values())
 
 agent_graph = None
 
@@ -101,9 +124,10 @@ def route_from_guardrail(state: AgentState) -> str:
     return "planner"
 
 # ─── PHASE 2: CONFIGURABLE HARD LIMITS ───
-MAX_ITERATIONS   = 8    # Prevent infinite Thought/Action loops within a single task
-MAX_TOOL_CALLS   = 10   # Prevent budget drain across the execution lifecycle
-MAX_REWORK_CYCLES = getattr(settings, "max_rework_cycles", 2)   # Cap Critic Reflection Executor rework loops per task
+MAX_ITERATIONS  = 8    # Prevent infinite Thought/Action loops within a single task
+MAX_TOOL_CALLS  = 10   # Prevent budget drain across the execution lifecycle
+# MAX_REWORK_CYCLES removed — rework loop eliminated in Sprint A.
+# Evaluation is now async (shadow eval worker) + online guardrail (output_guardrail node).
 
 def generate_tool_hash(tool_name: str, args: dict) -> str:
     """Creates a unique deterministic hash for a tool call to detect exact duplicates."""
@@ -151,32 +175,30 @@ def evaluate_tool_hooks(state: AgentState) -> str:
 
 async def action_tracker_node(state: AgentState):
     """
-    Interceptor node that updates workflow memory (action history & counters) 
-    BEFORE executing the actual tools.
+    Interceptor node that updates workflow memory (action history, human-readable
+    tool_call_log & counters) BEFORE executing the actual tools.
     """
     last_msg = state["messages"][-1]
     action_history = state.get("action_history", [])
+    tool_call_log = list(state.get("tool_call_log") or [])
     tool_call_count = state.get("tool_call_count", 0)
 
     new_hashes = []
+    new_call_logs = []
     if hasattr(last_msg, "tool_calls"):
         for tc in last_msg.tool_calls:
             new_hashes.append(generate_tool_hash(tc['name'], tc['args']))
+            args_preview = ", ".join(
+                f"{k}={repr(v)[:60]}" for k, v in (tc.get("args") or {}).items()
+            )
+            new_call_logs.append(f"{tc['name']}({args_preview})")
             tool_call_count += 1
 
     return {
         "action_history": action_history + new_hashes,
+        "tool_call_log": (tool_call_log + new_call_logs)[-20:],
         "tool_call_count": tool_call_count
     }
-
-def route_from_evaluator(state: AgentState) -> str:
-    if state.get("needs_rework"):
-        if state.get("rework_count", 0) >= MAX_REWORK_CYCLES:
-            FORCED_TERMINATION_TOTAL.labels(domain="travel_react_agent", reason="max_rework_cycles").inc()
-            logger.warning(f"==> [Evaluator Route] Status DEFICIENT but reached max rework cycles ({MAX_REWORK_CYCLES}). Accepting current response and routing to task_manager.")
-            return "task_manager"
-        return "travel_react_agent"
-    return "task_manager"
 
 def route_from_task_manager(state: AgentState) -> str:
     if state.get("current_task_id") is not None:
@@ -184,8 +206,17 @@ def route_from_task_manager(state: AgentState) -> str:
     return "final_synthesizer"
 
 def build_workflow(mcp_tools: list):
+    # ISS-023 FIX: Always register BOTH MCP tools and LOCAL_TOOLS (deduplicated by name)
+    # in ToolNode so both DevGraph (LangGraph Studio) and Production (startup.py) can
+    # execute search_hotel_database as well as MCP tools (search_web, etc.).
+    merged_tools_by_name = {
+        t.name: t for t in (list(mcp_tools or []) + list(LOCAL_TOOLS))
+    }
+    all_tools = list(merged_tools_by_name.values())
+    logger.info(f"==> [Workflow] Building ToolNode with tools: {list(merged_tools_by_name.keys())}")
+
     # Initialize and configure the central tool interface
-    tool_node = ToolNode(mcp_tools)
+    tool_node = ToolNode(all_tools)
     workflow = StateGraph(AgentState)
 
     # Register the Master Router along with all domain-isolated specialist nodes
@@ -197,13 +228,13 @@ def build_workflow(mcp_tools: list):
     workflow.add_node("travel_react_agent", node_travel_react_agent)
     workflow.add_node("planner", node_planner_agent)
     workflow.add_node("direct_executor_init", node_direct_executor_init)
-    workflow.add_node("evaluator_agent", node_evaluator_agent)
     workflow.add_node("task_manager", node_task_manager)
     workflow.add_node("finding_extractor", node_finding_extractor)
-    workflow.add_node("fact_checker", node_fact_checker)
+    workflow.add_node("output_guardrail", node_output_guardrail)  # Sprint A: online hot-path guard
     workflow.add_node("final_synthesizer", node_final_synthesizer)
     workflow.add_node("support_agent", node_support_agent)
     workflow.add_node("clarification_agent", node_clarification_agent)
+    # NOTE: fact_checker + evaluator_agent are now async shadow eval (shadow_eval_worker.py).
 
     workflow.set_entry_point("input_guardrail")
 
@@ -233,16 +264,17 @@ def build_workflow(mcp_tools: list):
     workflow.add_conditional_edges("travel_react_agent", evaluate_tool_hooks, executor_map)
 
     workflow.add_edge("action_tracker", "tools")
-    workflow.add_edge("finding_extractor", "fact_checker")
-    workflow.add_edge("fact_checker", "evaluator_agent")
     workflow.add_edge("tools", "travel_react_agent")
 
+    # finding_extractor → output_guardrail → (pass) task_manager
+    #                                       → (reask) travel_react_agent (max 1 re-ask)
+    workflow.add_edge("finding_extractor", "output_guardrail")
     workflow.add_conditional_edges(
-        "evaluator_agent",
-        route_from_evaluator,
+        "output_guardrail",
+        route_from_output_guardrail,
         {
-            "travel_react_agent": "travel_react_agent",
-            "task_manager": "task_manager"
+            "pass":  "task_manager",
+            "reask": "travel_react_agent",
         }
     )
 

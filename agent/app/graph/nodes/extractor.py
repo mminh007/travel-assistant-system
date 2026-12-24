@@ -32,6 +32,12 @@ async def node_finding_extractor(state: AgentState, config: RunnableConfig = Non
 
     RESULT: Writes to state['raw_executor_output'] and state['extracted_findings'],
     which are consumed by node_task_manager (no JSON parsing from messages needed).
+
+    SHADOW EVAL (ISS-024): Primary shadow eval emission was moved from per-subtask
+    extraction here to node_final_synthesizer so Evaluator audits the complete
+    user-facing response against MASTER OBJECTIVE with aggregated tool observations
+    and human-readable tool call logs (eliminating false DEFICIENT verdicts on
+    individual subtasks and cutting background eval load by ~4x).
     """
     logger.info("==> [PROCESS] FINDING_EXTRACTOR Extracting structured findings from executor output...")
 

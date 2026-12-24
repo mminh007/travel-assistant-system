@@ -1,180 +1,145 @@
 # ✈️ Travel Assistant System
 
-> A full-stack, AI-powered travel booking platform that pairs a production-grade **ASP.NET Core MVC** (.NET 10) web application with an autonomous **multi-agent AI engine** built on LangGraph — featuring interchangeable **9Router** (managed multi-provider cloud proxy) and **vLLM** (self-hosted GPU inference on local hardware or vast.ai) backends, hybrid RAG, semantic caching, and cryptographic response verification.
+> A full-stack, AI-powered travel booking platform pairing a production-grade **ASP.NET Core MVC (.NET 10)** web portal with an asynchronous **LangGraph multi-agent AI engine** — engineered around a fast & safe hot-path (`output_guardrail` inline + async RabbitMQ shadow evaluation), SRPT concurrency control, interchangeable **vLLM** / **9Router** inference backends, Qdrant Hybrid RAG & semantic caching, and ES256 cryptographic AI receipts.
 
 ---
 
 ## 📑 Table of Contents
 
-- [✈️ Travel Assistant System](#️-travel-assistant-system)
-  - [📑 Table of Contents](#-table-of-contents)
-  - [🚀 Overview](#-overview)
-  - [🛠️ System Architecture](#️-system-architecture)
-  - [✨ Key Features](#-key-features)
-  - [📚 Core Documentation Index](#-core-documentation-index)
-  - [🗝️ Tech Stack](#️-tech-stack)
-    - [Website (Frontend \& Web Layer)](#website-frontend--web-layer)
-    - [Agent Engine (AI \& Cognitive Layer)](#agent-engine-ai--cognitive-layer)
-  - [🔗 Project Structure](#-project-structure)
-  - [🤖 LLM Provider System](#-llm-provider-system)
-    - [9Router (Managed Cloud Proxy)](#9router-managed-cloud-proxy)
-    - [vLLM (Self-Hosted GPU Serving)](#vllm-self-hosted-gpu-serving)
-    - [Switching Providers](#switching-providers)
-  - [⚡ Prerequisites](#-prerequisites)
-  - [🚀 Getting Started](#-getting-started)
-    - [1. Clone Repository](#1-clone-repository)
-    - [2. Environment Configuration](#2-environment-configuration)
-      - [Configure Agent (`agent/.env`):](#configure-agent-agentenv)
-      - [Configure Website (`website/.env`):](#configure-website-websiteenv)
-    - [3. Start 9Router Gateway (If using 9Router)](#3-start-9router-gateway-if-using-9router)
-    - [4. Start Agent Engine Stack](#4-start-agent-engine-stack)
-    - [5. Run ASP.NET Core Website](#5-run-aspnet-core-website)
-  - [🔧 Infrastructure \& Ports Directory](#-infrastructure--ports-directory)
-  - [📊 Observability, Metrics \& Tracing](#-observability-metrics--tracing)
-  - [🚀 Performance \& Load Testing](#-performance--load-testing)
-  - [🧪 Running Automated Tests](#-running-automated-tests)
-    - [Agent Unit Tests](#agent-unit-tests)
-    - [gRPC Receipt Verification Test](#grpc-receipt-verification-test)
-    - [vLLM Serving Connectivity Check](#vllm-serving-connectivity-check)
-    - [ASP.NET Core Website Tests](#aspnet-core-website-tests)
-  - [🔒 Security \& Verifiable AI Receipts](#-security--verifiable-ai-receipts)
-  - [🤝 Contributing](#-contributing)
-  - [📄 License](#-license)
+- [🚀 Overview](#-overview)
+- [🛠️ System Architecture](#️-system-architecture)
+- [✨ Key Features](#-key-features)
+- [📚 Core Documentation Index](#-core-documentation-index)
+- [🗝️ Tech Stack](#️-tech-stack)
+- [🔗 Project Structure](#-project-structure)
+- [🤖 LLM Provider System](#-llm-provider-system)
+- [⚡ Prerequisites](#-prerequisites)
+- [🚀 Getting Started](#-getting-started)
+- [🔧 Infrastructure & Ports Directory](#-infrastructure--ports-directory)
+- [📊 Observability, Metrics & Tracing](#-observability-metrics--tracing)
+- [🚀 Performance & Load Testing](#-performance--load-testing)
+- [🧪 Running Automated Tests](#-running-automated-tests)
+- [🔒 Security & Verifiable AI Receipts](#-security--verifiable-ai-receipts)
+- [🤝 Contributing](#-contributing)
 
 ---
 
 ## 🚀 Overview
 
-The **Travel Assistant System** is a unified travel booking and advisory ecosystem. Users can search for flights and hotels, manage bookings, execute payments via Stripe, and interact with a streaming conversational AI travel advisor capable of building multi-day itineraries, finding accommodations, comparing flights, and answering travel policies.
+The **Travel Assistant System** unifies hotel/flight search, booking, Stripe checkout, and a real-time conversational AI travel advisor into two decoupled layers:
 
-The platform is engineered into two primary decoupled layers:
-1. **User Portal (Website):** ASP.NET Core MVC (.NET 10) application managing authentication, SQL Server data persistence via EF Core, Stripe payments, Amadeus Travel API integration, and real-time streaming via SignalR `ChatHub`.
-2. **Cognitive Agent Engine:** Python 3.11+ multi-agent backend powered by LangGraph, offering dual-transport streaming (HTTP SSE on port 8080 and gRPC on port 50051), Qdrant hybrid retrieval (Dense + BM25), semantic caching, and asynchronous RabbitMQ memory workers.
+1. **User Portal (`website/`):** An **ASP.NET Core MVC (.NET 10)** application backed by **SQL Server (EF Core 10)** with JWT HTTP-only cookie authentication + refresh token rotation, hotel catalog search (seeded with 100 Vietnamese hotels), Amadeus flight search (with automatic mock fallback), Stripe embedded/hosted checkout & webhook reconciliation, and real-time AI streaming through a **SignalR `ChatHub`** (`/chatHub`) connected to the agent over HTTP/2 gRPC.
+2. **Cognitive Agent Engine (`agent/`):** A **Python 3.11+ / LangGraph** multi-agent system serving unified streaming over **FastAPI SSE** (`POST /api/chat/stream`, port `8080`) and **Async gRPC** (`AgentService.StreamChat` & `PollJobResult`, port `50051`). It combines **Qdrant Hybrid RAG (INT8 Dense + BM25 + RRF)**, `model_version`-anchored semantic caching, **Redis `AsyncRedisSaver`** multi-turn checkpointing, **FastMCP** tools, and **4 RabbitMQ background workers** (memory mining, hotel sync, async shadow evaluation, and optional priority LLM queueing).
 
 ---
 
 ## 🛠️ System Architecture
 
-```
-┌─────────────────────────────────────────────────────────────────────────────┐
-│                             Web Browser / Client                            │
-└──────────────────────────────────────┬──────────────────────────────────────┘
-                                       │ HTTP / WebSockets (SignalR)
-┌──────────────────────────────────────▼──────────────────────────────────────┐
-│                    Website  (ASP.NET Core MVC / .NET 10)                    │
-│  ┌──────────────────┐  ┌──────────────────┐  ┌───────────────────────────┐  │
-│  │ MVC Controllers  │  │ Domain Services  │  │   SignalR ChatHub         │  │
-│  │ (Auth, Bookings, │  │ (Amadeus API,    │  │   (Real-time Token Stream │  │
-│  │  Hotels, Flights)│  │  Stripe Payments)│  │    to Browser Clients)    │  │
-│  └────────┬─────────┘  └──────────────────┘  └─────────────┬─────────────┘  │
-│           │ SQL Server (EF Core)                           │ gRPC           │
-└───────────┼────────────────────────────────────────────────┼────────────────┘
-            │                                                │ (port 50051)
-┌───────────┼────────────────────────────────────────────────┼────────────────┐
-│           │            Agent Engine  (Python / Docker)     │                │
-│  ┌────────▼──────────┐                          ┌──────────▼─────────────┐  │
-│  │ FastAPI REST API  │                          │  gRPC Streaming Engine │  │
-│  │ (SSE /chat/stream)│                          │  (AgentService.Chat)   │  │
-│  │   (port 8080)     │                          │     (port 50051)       │  │
-│  └────────┬──────────┘                          └──────────┬─────────────┘  │
-│           │                                                │                │
-│           └───────────────────────┬────────────────────────┘                │
-│                                   │                                         │
-│  ┌────────────────────────────────▼──────────────────────────────────────┐  │
-│  │                    ChatStreamService Pipeline                         │  │
-│  │  • Qdrant Semantic Cache Check (Instant TTFT < 50ms on Cache Hit)     │  │
-│  │  • LangGraph StateGraph Execution (6-Phase Multi-Agent Graph)         │  │
-│  │  • SECP256R1 Cryptographic AI Response Receipt Signing                │  │
-│  │  • Async Memory Mining Task Dispatch to RabbitMQ                      │  │
-│  └────────────────────────────────┬──────────────────────────────────────┘  │
-│                                   │                                         │
-│  ┌────────────────────────────────▼──────────────────────────────────────┐  │
-│  │                       LangGraph StateGraph                            │  │
-│  │  [Phase 0] input_guardrail → Complexity & Intent Classification       │  │
-│  │  [Phase 1] planner (Multi-task) | direct_executor_init (Fast-path)    │  │
-│  │  [Phase 2] travel_react_agent (ReAct Tool Loop + Action Tracker)      │  │
-│  │  [Phase 3] finding_extractor (2-Phase Separation) → fact_checker      │  │
-│  │  [Phase 4] evaluator_agent (Critic & Rework Gate, max 2 cycles)       │  │
-│  │  [Phase 5] task_manager (Context Sandboxing) → final_synthesizer      │  │
-│  └────────────────────────────────┬──────────────────────────────────────┘  │
-│                                   │                                         │
-│  ┌────────────────────────────────▼──────────────────────────────────────┐  │
-│  │                        LLM Provider Layer                             │  │
-│  │                                                                       │  │
-│  │  ┌─────────────────────────────┐    ┌──────────────────────────────┐  │  │
-│  │  │   9Router Managed Proxy     │    │   vLLM Self-Hosted Engine    │  │  │
-│  │  │   (port 20128)              │    │   (vast.ai / Local GPU)      │  │  │
-│  │  │   OpenAI · Anthropic Claude │    │   Qwen2.5-3B-Instruct-AWQ    │  │  │
-│  │  │   Google Gemini · DeepSeek  │    │   + Qwen3-Embedding-4B       │  │  │
-│  │  └─────────────────────────────┘    └──────────────────────────────┘  │  │
-│  └───────────────────────────────────────────────────────────────────────┘  │
-│                                                                             │
-│  ┌───────────────────────────────────────────────────────────────────────┐  │
-│  │                   Supporting Infrastructure                           │  │
-│  │  Redis (Sessions) · Qdrant (Hybrid RAG) · RabbitMQ (Worker Queue)     │  │
-│  │  Prometheus (Metrics Scraping) · Grafana (Dashboards on port 3001)    │  │
-│  └───────────────────────────────────────────────────────────────────────┘  │
-└─────────────────────────────────────────────────────────────────────────────┘
+```mermaid
+flowchart TD
+    CLIENT["Web Browser / External Client"] -->|HTTP / SignalR WebSockets| WEB
+    CLIENT -->|Direct HTTP SSE :8080| API
+
+    subgraph WEBSITE["Layer 1: Website Portal (ASP.NET Core MVC · .NET 10)"]
+        WEB["MVC Controllers & Razor Views\nAccount · Hotel · Flight · Booking · Payment · UserProfile"]
+        MW["Middleware Pipeline\nCorrelationId · GlobalException · JwtMiddleware"]
+        SVC["Domain Services\nAuthService · HotelService · BookingService · AmadeusService · Stripe"]
+        HUB["SignalR ChatHub (/chatHub)\nGrpc.Net.Client + Correlation/Auth Metadata"]
+        SQL[("SQL Server (BookingDb)\nEF Core 10 · 6 Entities")]
+        WEB --> MW --> SVC --> SQL
+        WEB --> HUB
+    end
+
+    HUB -->|HTTP/2 gRPC :50051| GRPC
+
+    subgraph AGENT["Layer 2: Cognitive Agent Engine (Python 3.11+ · Docker Compose)"]
+        API["FastAPI Server (:8080)\n/api/chat/stream · /api/config/provider · /metrics\n+ 24h APScheduler Pruning"]
+        GRPC["Async gRPC Server (:50051, metrics :8002→8001)\nUserOwnershipInterceptor · Client Cancel Guard"]
+        STREAM["ChatStreamService\nSemantic Cache → Hot-Path Graph (or Option C Queue) → ES256 Receipt"]
+        API --> STREAM
+        GRPC --> STREAM
+
+        GRAPH["LangGraph Hot-Path (13 Nodes)\ninput_guardrail → planner / direct_executor_init\n→ travel_react_agent ↔ tools (MCP + Local)\n→ finding_extractor → output_guardrail (cap 1 re-ask)\n→ task_manager (Context Sandbox) → final_synthesizer"]
+
+        STREAM -->|Cache Miss| GRAPH
+        STREAM -.->|Cache Hit TTFT < 50ms| SCACHE[("Qdrant Semantic Cache\nsemantic_cache[_vllm]")]
+        GRAPH -->|SRPT PrioritySemaphore| LLM["LLM Provider Layer\nvLLM (Qwen2.5-7B-AWQ :18000 + Qwen3-Embed :8081)\nor 9Router Cloud Proxy (:20128)"]
+        GRAPH -->|Local Tool| QHOTEL[("Qdrant Hotel Store\nhotels_collection[_vllm]")]
+        GRAPH -->|Stdio MCP + HS256 JWT| MCP["FastMCP Subprocess\nAsyncTavilyClient (search_web)"]
+        GRAPH -->|Checkpointer & Slots| REDIS[("Redis Stack (:6379)\nAsyncRedisSaver · Configs · Jobs")]
+
+        subgraph WORKERS["Background Worker Container (app/worker_main.py)"]
+            W1["MemoryWorker\nfact_extraction_queue"]
+            W2["HotelSyncHandler\nhotel_sync_queue"]
+            W3["ShadowEvalWorker\neval.shadow (FactChecker + Evaluator)"]
+            W4["LLMWorker (Option C)\nllm.requests (x-max-priority=3)"]
+        end
+
+        MQ["RabbitMQ Broker (:5672 / UI :15672)\nDLX + DLQ per Queue"]
+        STREAM -->|Auth Memory & Option C| MQ
+        GRAPH -.->|5% Sampled Eval| MQ
+        MQ --> W1 & W2 & W3 & W4
+        W1 --> QMEM[("Qdrant Memory\nlong_term_memory[_vllm]")]
+        W2 --> QHOTEL
+        W3 --> LLM
+        W3 --> LF["Langfuse (:3000)\nTraces & Quality Scores"]
+    end
+
+    API & GRPC & LLM -.->|/metrics scrape 5s| PROM["Prometheus (:9090)"]
+    PROM --> GRAF["Grafana (:3001)\n3 Provisioned Dashboards"]
 ```
 
 ---
 
 ## ✨ Key Features
 
-* **Multi-Agent Orchestration with LangGraph:** 6-phase directed state graph featuring guardrail filtering, dynamic complexity-based routing, ReAct tool execution, and self-correcting evaluation loops.
-* **Dual-Transport Streaming:** Unified `ChatStreamService` powering both HTTP SSE (`/chat/stream`) and high-performance server-streaming gRPC (`AgentService.StreamChat`).
-* **Interchangeable LLM Providers:** Switch between **9Router** (OpenAI, Claude, Gemini, DeepSeek) and **vLLM** (self-hosted Qwen 2.5 on GPU) via a single environment variable (`LLM_PROVIDER`).
-* **2-Phase Generation & Extraction Separation:** Executors generate free-form natural Markdown; a dedicated `finding_extractor` parses structured Pydantic schemas downstream, eliminating `JSONDecodeError` failures.
-* **Deterministic Programmatic Safeguards:** Hard-coded guardrails enforce maximum iterations (`MAX_ITERATIONS = 8`), tool call budgets (`MAX_TOOL_CALLS = 10`), MD5-based duplicate action blocking, and capped rework cycles (`MAX_REWORK_CYCLES = 2`).
-* **Strict Anti-Drift Language Matching:** Injected prompt constraints prevent local open-weights LLMs from drifting into Chinese tokens when analyzing multi-hop tool outputs.
-* **Verifiable Response Provenance:** Every completed stream includes an ECDSA (SECP256R1) cryptographic **AI Response Receipt** signing the session ID, timestamp, and SHA-256 hash of the generated answer.
-* **Hybrid RAG & Semantic Caching:** Qdrant vector database combining dense semantic embeddings with BM25 sparse search and Reciprocal Rank Fusion (RRF); semantic cache delivers instant responses with TTFT < 50ms.
-* **Asynchronous Memory Mining:** Offloads user preference extraction and profile enrichment to a background RabbitMQ consumer pipeline (`MemoryWorker`), keeping chat latency low.
-* **Comprehensive k6 Performance Suite:** Built-in load testing covering 10 to 1000 concurrent Virtual Users across both SSE and gRPC protocols with automated HTML/JSON reports and Grafana visualization.
+* **Fast & Safe Multi-Agent Hot-Path:** 13-node LangGraph workflow with Tier-1 `input_guardrail`, complexity-based routing (`low` fast-path vs. `medium`/`high` planner), ReAct tool execution, two-phase `finding_extractor`, and ultra-fast inline `output_guardrail` (`<5ms` regex or optional Guardrails AI Hub classifier, max `1` re-ask).
+* **Asynchronous Shadow Evaluation & Langfuse Scoring:** Heavy LLM fact-checking (`node_fact_checker`) and multi-axis rubric evaluation (`node_evaluator_agent`) run off the hot path via RabbitMQ (`eval.shadow`, 5% sampled on non-low queries) and publish quality scores directly to Langfuse.
+* **O(1) Multi-Turn Working Memory:** Persists structured `TravelSlots` (destination, dates, budget, travelers, preferences) and deduplicated `user_constraints` across turns in Redis (`AsyncRedisSaver`) alongside bounded compact conversation history.
+* **SRPT Concurrency Control & Optional Priority Queue:** Custom min-heap `PrioritySemaphore` prevents breadth-first starvation under load by prioritizing near-completion stages (`final_synthesizer` > `finding_extractor` > `travel_react_agent` > `input_guardrail`). Supports optional **Option C** RabbitMQ priority queueing (`USE_LLM_QUEUE=True`, `x-max-priority=3`) with `PollJobResult`.
+* **Interchangeable LLM Backends:** Switch between self-hosted **vLLM** (`Qwen/Qwen2.5-7B-Instruct-AWQ` + `Qwen/Qwen3-Embedding-4B`, `8192` context, prefix caching & chunked prefill) and **9Router** (OpenAI, Claude, Gemini, DeepSeek) via `LLM_PROVIDER`, with automatic Qdrant collection dimension isolation.
+* **Hybrid RAG & Versioned Semantic Caching:** Qdrant native hybrid search combining INT8-quantized dense vectors, `fastembed` `Qdrant/bm25` sparse vectors, and Reciprocal Rank Fusion (`Fusion.RRF`), paired with `model_version`-anchored semantic caching (`cosine >= 0.92` + Jaccard rerank).
+* **Dual-Transport Streaming & Verifiable AI Receipts:** Shared `ChatStreamService` powers both FastAPI SSE (`/api/chat/stream`) and Async gRPC (`AgentService.StreamChat`), signing every cache-miss completion with an **ECDSA SECP256R1 (ES256)** digital receipt.
+* **Full Travel Booking Web Portal:** ASP.NET Core MVC (.NET 10) portal with hotel search & room availability, Amadeus flight search, Stripe Checkout (embedded & hosted) + webhook handling, booking history with 24-hour cancellation enforcement, and SignalR live chat.
+* **Enterprise Observability & k6 QA Suite:** 28 Prometheus metrics across 8 groups, 3 auto-provisioned Grafana dashboards, Langfuse tracing, and a v2.0.0 k6 suite (20 standardized test cases across 11 load profiles up to 1000 VUs).
 
 ---
 
 ## 📚 Core Documentation Index
 
-For in-depth architectural and operational guides, consult the dedicated documentation files:
-
-| Documentation                  | File Path                                                                                      | Focus Area                                                                                                           |
-| ------------------------------ | ---------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------- |
-| **Agent System Architecture**  | [`agent/README.md`](agent/README.md)                                                           | Exhaustive overview of LangGraph nodes, `AgentState`, safeguards, tiered LLM instantiation, and streaming internals. |
-| **Metrics Tracking Reference** | [`agent/docs/metrics_tracking.md`](agent/docs/metrics_tracking.md)                             | Comprehensive dictionary of all Prometheus metrics (Traffic, TTFT, Nodes, Safeguards, Cache, Costs, vLLM, k6).       |
-| **vLLM Deployment on vast.ai** | [`agent/docs/vast_setup_vllm.md`](agent/docs/vast_setup_vllm.md)                               | Step-by-step setup running concurrent LLM + Embedding servers on a single vast.ai RTX 3090 GPU (24GB VRAM).          |
-| **Performance & Load Testing** | [`agent/docs/PERFORMANCE_TEST_GUIDE.md`](agent/docs/PERFORMANCE_TEST_GUIDE.md)                 | Detailed procedures and command lines for running k6 step-up, smoke, soak, spike, and complexity-isolated tests.     |
-| **Structured Output Design**   | [`agent/docs/structured_output_design_guide.md`](agent/docs/structured_output_design_guide.md) | Architectural rationale for 2-phase generation/extraction separation and vLLM structured output handling.            |
-| **Service Ports & Directory**  | [`agent/docs/api_document.md`](agent/docs/api_document.md)                                     | Complete directory of Docker Compose host ports, URLs, endpoints, and default service credentials.                   |
-| **Master Agent Manifest**      | [`agent/workflow.md`](agent/workflow.md)                                                       | Master supervisor operational principles, intent taxonomy, and anti-drift language matching rules.                   |
+| Documentation | File Path | Focus Area |
+|---|---|---|
+| **Full-Stack Architecture Spec** | [`docs/architecture.md`](docs/architecture.md) | Complete end-to-end architecture across Website (.NET 10), Agent hot-path, workers, and sequence diagrams. |
+| **Cognitive Agent Specification** | [`agent/README.md`](agent/README.md) | Deep dive into all 13 LangGraph nodes, `AgentState`, `output_guardrail`, `PrioritySemaphore`, workers, and MCP tools. |
+| **Service Ports & API Directory** | [`agent/docs/guides/api_document.md`](agent/docs/guides/api_document.md) | Complete reference of Docker host ports, URLs, API endpoints, and default service credentials. |
+| **Metrics Tracking Reference** | [`agent/docs/guides/metrics_tracking.md`](agent/docs/guides/metrics_tracking.md) | Full catalog of Prometheus metrics (Traffic, TTFT, Nodes, Safeguards, RAG/Cache, Tokens/Cost, vLLM, k6). |
+| **Structured Output Design Guide** | [`agent/docs/guides/structured_output_design_guide.md`](agent/docs/guides/structured_output_design_guide.md) | Rationale for two-phase generation/extraction separation and cross-provider structured output handling. |
+| **LLM Confusion Matrix Guide** | [`agent/docs/guides/confusion_matrix_for_llm_systems.md`](agent/docs/guides/confusion_matrix_for_llm_systems.md) | Evaluation methodology for guardrail precision/recall and hallucination quality gates. |
+| **vLLM Deployment on vast.ai** | [`agent/docs/vast_setup_vllm.md`](agent/docs/vast_setup_vllm.md) | Step-by-step setup for co-located LLM + Embedding servers on a single RTX 3090 (24GB VRAM). |
+| **QA & k6 Test Specification** | [`agent/load_tests/TEST_CASES.md`](agent/load_tests/TEST_CASES.md) | 20 standardized functional, resilience, performance, and negative test cases with Go/No-Go SLAs. |
+| **Master Agent Manifest** | [`agent/workflow.md`](agent/workflow.md) | Operational principles, tool directives, and anti-drift language matching rules loaded by agent prompts. |
 
 ---
 
 ## 🗝️ Tech Stack
 
 ### Website (Frontend & Web Layer)
-* **Framework:** ASP.NET Core MVC (.NET 10)
-* **ORM:** Entity Framework Core 10 + SQL Server
-* **Real-time Streaming:** SignalR (`ChatHub`)
-* **AI Integration:** gRPC client (`Grpc.Net.Client` referencing `Protos/chat.proto`)
-* **Payments:** Stripe.net
-* **Travel Data:** Amadeus Travel API
-* **Security:** JWT Bearer authentication (HTTP-only secure cookies)
+* **Framework:** ASP.NET Core MVC (`net10.0`)
+* **Database & ORM:** SQL Server + Entity Framework Core `10.0.9` (6 domain entities, 3 migrations, 100 seeded hotels)
+* **Real-Time Chat Bridge:** SignalR (`/chatHub`) + `Grpc.Net.Client` `2.80.0` (`Protos/chat.proto`)
+* **Payments:** `Stripe.net` `52.1.0` (Embedded & Hosted Checkout + Webhook verification)
+* **Flight Search:** Amadeus Travel API (`/v2/shopping/flight-offers`, OAuth2 token caching + mock fallback)
+* **Authentication & Security:** JWT Bearer (`15m` access + `7d` refresh token rotation in `HttpOnly` `Secure` `SameSite=Lax` cookies), `CorrelationIdMiddleware`, `GlobalExceptionMiddleware`
 
 ### Agent Engine (AI & Cognitive Layer)
-* **Runtime:** Python 3.11+
-* **Orchestration:** LangGraph `StateGraph`
-* **Web & API Framework:** FastAPI + Uvicorn
-* **gRPC Server:** `grpcio` + `grpcio-tools` (port 50051)
-* **Cloud LLM Gateway:** **9Router** (OpenAI-compatible proxy, port 20128)
-* **Self-Hosted Inference:** **vLLM** (`Qwen2.5-3B-Instruct-AWQ` + `Qwen3-Embedding-4B`)
-* **Tool Calling Protocol:** Model Context Protocol (MCP) via `langchain-mcp-adapters`
-* **Web Search:** Tavily API
-* **Vector Store & Semantic Cache:** Qdrant (Dense + Sparse BM25 Hybrid Retrieval)
-* **Session Store & Checkpointer:** Redis (`AsyncRedisSaver`)
-* **Message Broker:** RabbitMQ (`aio-pika` / `pika`)
-* **Observability:** Prometheus · Grafana · Langfuse · Langsmith
-* **Load Testing:** k6 Distributed Runner
+* **Runtime & Orchestration:** Python 3.11+, LangGraph (`StateGraph`), LangChain (`langchain-openai`, `langchain-mcp-adapters`)
+* **APIs & Streaming:** FastAPI + Uvicorn (`:8080`), Async `grpcio` (`:50051` + Prometheus `:8001`→host `:8002`), `APScheduler`
+* **Inference Backends:** **vLLM** (`Qwen/Qwen2.5-7B-Instruct-AWQ` + `Qwen/Qwen3-Embedding-4B`) or **9Router** (`:20128`)
+* **Tool Protocol & Search:** Model Context Protocol (`FastMCP` over stdio with HS256 JWT handshake), `AsyncTavilyClient` (`tiktoken` 2000-token cap), Local Qdrant Hotel Search
+* **Vector DB & Hybrid RAG:** Qdrant (`INT8` Scalar Quantization + `fastembed` `Qdrant/bm25` + native `Fusion.RRF`)
+* **Session & Job Store:** Redis Stack (`AsyncRedisSaver`, encrypted `user_config:*`, Option C `llm_result:*`)
+* **Async Workers:** RabbitMQ 3 Management (`aio-pika`, 4 durable queues with DLX/DLQ)
+* **Observability & Testing:** Prometheus `v2.51.0` (native histograms), Grafana `10.4.1`, Langfuse v2, k6, Pytest
 
 ---
 
@@ -182,312 +147,283 @@ For in-depth architectural and operational guides, consult the dedicated documen
 
 ```
 travel-assistant-system/
-├── website/                                 # ASP.NET Core MVC Application (.NET 10)
-│   ├── Controllers/                         # MVC & API controllers
-│   │   ├── AccountController.cs             # Authentication & user sessions
-│   │   ├── BookingController.cs             # Hotel & flight bookings
-│   │   ├── FlightController.cs              # Flight search (Amadeus)
-│   │   ├── HotelController.cs               # Hotel search & amenities
-│   │   ├── PaymentController.cs             # Stripe checkout & webhooks
-│   │   └── UserProfileController.cs         # Preferences & history
+├── docs/
+│   └── architecture.md                        # End-to-end full-stack architecture specification
+│
+├── website/                                   # ASP.NET Core MVC Portal (.NET 10)
+│   ├── Controllers/                           # Home, Account, Hotel, Flight, Booking, Payment, UserProfile
+│   ├── Data/                                  # AppDbContext, DbSeeder, hotels_seed.json (100 hotels)
 │   ├── Hubs/
-│   │   └── ChatHub.cs                       # SignalR Hub streaming from gRPC agent
-│   ├── Models/                              # EF Core entity models
-│   ├── Views/                               # Razor Views (UI layout)
-│   ├── Services/                            # Business logic & external API clients
-│   ├── Middleware/                          # JWT, Correlation ID, Global Exception handlers
-│   ├── Protos/                              # Shared gRPC protobuf definitions (chat.proto)
-│   ├── Program.cs                           # App startup & dependency injection
+│   │   └── ChatHub.cs                         # [Authorize] SignalR Hub streaming from gRPC agent
+│   ├── Middleware/                            # CorrelationId, GlobalException, JwtMiddleware
+│   ├── Migrations/                            # EF Core SQL Server migrations
+│   ├── Models/                                # Domain (User, RefreshToken, Hotel, RoomType, BookingRecord, Payment), DTOs, ViewModels
+│   ├── Protos/chat.proto                      # Client gRPC contract (StreamChat)
+│   ├── Services/                              # AuthService, HotelService, BookingService, AmadeusService + Interfaces
+│   ├── Views/ & wwwroot/                      # Razor Views, modular JS, SignalR client
+│   ├── Program.cs                             # DI, JWT/Cookie auth, SignalR, gRPC client, startup seeding
 │   └── Booking.Web.csproj
 │
-├── agent/                                   # Python Cognitive Agent Engine
+├── agent/                                     # Python Cognitive Agent Engine
 │   ├── app/
-│   │   ├── graph/                           # LangGraph multi-agent implementation
-│   │   │   ├── nodes/                       # Modular graph node functions
-│   │   │   │   ├── guardrail.py             # Phase 0: Input guardrail & routing
-│   │   │   │   ├── planner.py               # Phase 1: Planner & direct init
-│   │   │   │   ├── executor.py              # Phase 2: travel_react_agent, support, clarification
-│   │   │   │   ├── extractor.py             # Phase 3: finding_extractor (2-phase)
-│   │   │   │   ├── evaluator.py             # Phase 4: fact_checker & evaluator_agent
-│   │   │   │   ├── synthesizer.py           # Phase 5: task_manager & final_synthesizer
-│   │   │   │   └── __init__.py              # Public node exports
-│   │   │   ├── workflow.py                  # StateGraph compiler & conditional routers
-│   │   │   ├── state.py                     # AgentState TypedDict schema
-│   │   │   ├── schemas.py                   # Pydantic schemas (ExecutorOutput, Findings)
-│   │   │   ├── config.py                    # Tiered LLM factory, semaphores & 3-level caching
-│   │   │   └── utils.py                     # Token cost tracking & manifest loader
-│   │   ├── api/                             # FastAPI endpoints & route registry
-│   │   │   ├── routes/                      # /chat/stream, /config/provider, etc.
-│   │   │   └── auth.py                      # JWT verification dependencies
-│   │   ├── grpc_layer/                      # Generated protobuf stubs & interceptors
-│   │   ├── grpc_server.py                   # gRPC server entry point (port 50051)
-│   │   ├── main.py                          # FastAPI application entry point (port 8080)
-│   │   ├── worker_main.py                   # RabbitMQ background memory extraction worker
+│   │   ├── graph/
+│   │   │   ├── nodes/                         # guardrail, planner, executor, extractor, output_guardrail, synthesizer, evaluator (async)
+│   │   │   ├── workflow.py                    # 13-node StateGraph compiler, routers & LangGraph Studio factory
+│   │   │   ├── state.py                       # AgentState TypedDict (slots, safeguards, extraction, eval scores)
+│   │   │   ├── schemas.py                     # Pydantic schemas (TravelSlots, InputGuardrailOutput, ExecutorOutput, etc.)
+│   │   │   ├── config.py                      # Tiered LLM factory, 3-level caching & invoke_llm_with_limit()
+│   │   │   └── utils.py                       # Token audit, message pruning, compact history & manifest loader
+│   │   ├── api/                               # FastAPI router_registry, auth (X-User-Id), deps, routes (chat, config, vision_demo)
+│   │   ├── grpc_layer/                        # Generated protobuf stubs & UserOwnershipInterceptor
+│   │   ├── bootstrap/                         # Singleton Container, startup lifecycle & Redis/LLM health pings
+│   │   ├── core/                              # Settings, PrioritySemaphore (SRPT), cost_model, metrics, langfuse_scores, helpers (ES256, AES-256-GCM, HS256)
+│   │   ├── infrastructure/                    # EmbeddingProvider & Qdrant stores (vector, memory, hotel, semantic_cache)
+│   │   ├── retrieval/                         # HybridRetriever, BM25Retriever, RRF fusion
+│   │   ├── mcp/                               # FastMCP stdio server (search_web, core_tools), local_tools (search_hotel_database), tool_registry
 │   │   ├── services/
-│   │   │   └── streaming/
-│   │   │       └── chat_stream_service.py   # Unified SSE & gRPC streaming engine
-│   │   ├── infrastructure/                  # Qdrant client, cache & hybrid retriever
-│   │   ├── mcp/                             # Model Context Protocol tools & client
-│   │   ├── core/                            # Pydantic settings, structured logger, metrics
-│   │   └── bootstrap/                       # Container bootstrap & lifecycle events
-│   │
-│   ├── load_tests/                          # k6 Load Testing Suite
-│   │   ├── travel_perf_test.js              # HTTP SSE load test script
-│   │   ├── travel_grpc_perf_test.js         # gRPC streaming load test script
-│   │   ├── questions_db.json                # 60 real travel questions (Low/Medium/High)
-│   │   ├── export_system_metrics.py         # Unified 360° metrics exporter
-│   │   └── reports/                         # Automated HTML and JSON reports
-│   │
-│   ├── serving/vllm/                        # Self-hosted vLLM configuration & benchmarks
-│   │   ├── configs/                         # 6 GPU optimization launch scripts
-│   │   └── test_connection.py               # Connectivity diagnostic script
-│   │
-│   ├── docs/                                # Technical Documentation
-│   │   ├── api_document.md                  # Service ports & endpoints directory
-│   │   ├── metrics_tracking.md              # Prometheus & Grafana metrics reference
-│   │   ├── PERFORMANCE_TEST_GUIDE.md        # k6 load testing execution guide
-│   │   ├── structured_output_design_guide.md# 2-phase structured output design guide
-│   │   └── vast_setup_vllm.md               # vLLM deployment guide on vast.ai
-│   │
-│   ├── workflow.md                          # Master supervisor prompt manifest
-│   ├── docker-compose.yml                   # Primary Docker stack
-│   ├── docker-compose.9router.yml           # 9Router AI Gateway container
-│   ├── docker-compose.tracing.yml           # Tracing stack (Langfuse)
-│   ├── docker-compose.studio.yml            # LangGraph Studio dev environment
-│   ├── prometheus.yml                       # Prometheus scrape targets
-│   └── requirements.txt
+│   │   │   ├── streaming/chat_stream_service.py # Unified SSE & gRPC streaming engine + Option C queue dispatch
+│   │   │   ├── background_tasks/              # rabbitmq_publisher, hotel_sync_handler, shadow_eval_worker, llm_queue_publisher, llm_worker, pruning_policy
+│   │   │   ├── memory_management/             # MemoryService & MemoryWorker
+│   │   │   ├── llm/                           # FactExtractor & QueryTransformer
+│   │   │   └── job_result_store.py            # Redis job status & result polling store
+│   │   ├── main.py                            # FastAPI server entrypoint (:8080)
+│   │   ├── grpc_server.py                     # Async gRPC server entrypoint (:50051, metrics :8001)
+│   │   └── worker_main.py                     # 4-consumer RabbitMQ background worker entrypoint
+│   ├── protos/chat.proto                      # Full gRPC proto (StreamChat, PollJobResult, UpdateProviderConfig)
+│   ├── scripts/seed_hotels.py                 # Syncs SQL Server BookingDb hotels into Qdrant hotels_collection
+│   ├── serving/vllm/                          # Launch configs (baseline→awq_kv_fp8, embedding) & 6 benchmark suites
+│   ├── load_tests/                            # k6 v2.0.0 suite (SSE, gRPC, E2E functional, 11 profiles, metrics exporter, asset validator)
+│   ├── grafana/                               # Auto-provisioned Prometheus datasource & 3 JSON dashboards
+│   ├── docs/                                  # Guides (API, metrics, structured output, confusion matrix) & vast.ai vLLM setup
+│   ├── tests/unit/                            # 8 Pytest unit test suites (31 tests)
+│   ├── docker-compose.yml                     # Core stack + k6 perftest/loadtest profiles
+│   ├── docker-compose.9router.yml             # Optional 9Router multi-cloud gateway
+│   ├── docker-compose.tracing.yml             # Optional Langfuse v2 + PostgreSQL tracing stack
+│   ├── docker-compose.studio.yml              # Optional LangGraph Studio dev server
+│   ├── prometheus.yml                         # Prometheus scrape configuration
+│   ├── workflow.md                            # Master agent prompt manifest
+│   └── README.md                              # Detailed Agent Engine architecture specification
 │
-├── AGENTS.md                                # GitNexus Codebase Intelligence Index
-└── README.md                                # Project Root Documentation
+└── README.md                                  # Project root documentation
 ```
 
 ---
 
 ## 🤖 LLM Provider System
 
-The agent engine supports two interchangeable LLM backends controlled by the `LLM_PROVIDER` environment variable in `agent/.env`.
+Controlled by `LLM_PROVIDER` in `agent/.env` (note: `agent/docker-compose.yml` defaults to `vllm`, while `Settings` defaults to `nine_router` when running outside Compose):
 
-### 9Router (Managed Cloud Proxy)
+### vLLM (Self-Hosted GPU Serving — Docker Compose Default)
 
-Set `LLM_PROVIDER=nine_router` to route through a local or remote 9Router instance (`port 20128`), proxying requests to commercial cloud APIs under unified billing:
+| Server | Default Model | Port (Host / Compose) | Context | Role |
+|---|---|---|---|---|
+| **LLM Server** | `Qwen/Qwen2.5-7B-Instruct-AWQ` *(fallback in `.env.example`: `3B-AWQ`)* | `18000` (`host.docker.internal:18000/v1`) | `8192` | Classification, planning, ReAct tool calling (`hermes` parser), extraction & synthesis |
+| **Embedding Server** | `Qwen/Qwen3-Embedding-4B` | `10100` (forwarded to host `8081`) | `4096` | Dense `2560`-dim vectors for Qdrant Hybrid RAG & semantic cache |
 
-| Model Tier                      | Default Model | Node Workloads                                                                          |
-| ------------------------------- | ------------- | --------------------------------------------------------------------------------------- |
-| **Tier 1 (Fast & Low-Cost)**    | `gpt-4o-mini` | `input_guardrail`, `finding_extractor`, `clarification_agent`                           |
-| **Tier 2 (Balanced Reasoning)** | `gpt-4o`      | `planner`, `travel_react_agent`, `fact_checker`, `evaluator_agent`, `final_synthesizer` |
-| **Tier 3 (Deep Reasoning)**     | `o1-mini`     | Complex optimization and algorithmic travel planning                                    |
+> Qdrant automatically isolates collections (`long_term_memory_vllm`, `hotels_collection_vllm`, `semantic_cache_vllm`) in `vllm` mode so `2560`-dim and `1536`-dim embeddings never collide. See [`agent/docs/vast_setup_vllm.md`](agent/docs/vast_setup_vllm.md) for co-located RTX 3090 deployment.
 
-### vLLM (Self-Hosted GPU Serving)
+### 9Router (Managed Multi-Cloud Proxy)
 
-Set `LLM_PROVIDER=vllm` to route requests to an OpenAI-compatible vLLM serving instance running locally or on [vast.ai](https://vast.ai):
-
-| Server               | Model                          | Target Port | Context Length | Role                                                 |
-| -------------------- | ------------------------------ | ----------- | -------------- | ---------------------------------------------------- |
-| **LLM Server**       | `Qwen/Qwen2.5-3B-Instruct-AWQ` | `8000`      | 4096           | Reasoning, planning, extraction & synthesis          |
-| **Embedding Server** | `Qwen/Qwen3-Embedding-4B`      | `10100`     | 4096           | Dense vector embeddings for Qdrant (2560 dimensions) |
-
-> ℹ️ Qdrant automatically uses dedicated collections (`long_term_memory_vllm` and `hotels_collection_vllm`) when running in vLLM mode to maintain dimension isolation. For a complete guide to deploying on vast.ai with an RTX 3090, see [`agent/docs/vast_setup_vllm.md`](agent/docs/vast_setup_vllm.md).
+| Model Tier | Default Model | Workloads |
+|---|---|---|
+| **Tier 1 (Fast & Low-Cost)** | `gpt-4o-mini` | `input_guardrail`, `support_agent`, `clarification_agent`, `finding_extractor`, `fact_checker`, `FactExtractor` |
+| **Tier 2 (Balanced Reasoning)** | `gpt-4o` | `planner`, `travel_react_agent`, `final_synthesizer`, `evaluator_agent` |
+| **Tier 3 (Deep Reasoning)** | `o1-mini` | Complex algorithmic optimization |
 
 ### Switching Providers
 
 Edit `agent/.env`:
 ```env
-# Option A: 9Router Proxy (Default)
-LLM_PROVIDER=nine_router
-NINE_ROUTER_BASE_URL=http://localhost:20128/v1
-NINE_ROUTER_API_KEY=nine-router-key
-
-# Option B: vLLM Self-Hosted
+# Option A: vLLM Self-Hosted (Default in docker-compose.yml)
 LLM_PROVIDER=vllm
-VLLM_BASE_URL=http://localhost:8000/v1
-VLLM_MODEL=Qwen2.5-3B-Instruct-AWQ
+VLLM_BASE_URL=http://host.docker.internal:18000/v1
+VLLM_EMBEDDING_BASE_URL=http://host.docker.internal:8081/v1
+VLLM_MODEL=Qwen/Qwen2.5-7B-Instruct-AWQ
+VLLM_EMBEDDING_MODEL=Qwen/Qwen3-Embedding-4B
+VLLM_MAX_CONTEXT_TOKENS=8192
 VLLM_API_KEY=EMPTY
+
+# Option B: 9Router Multi-Cloud Proxy
+LLM_PROVIDER=nine_router
+NINE_ROUTER_BASE_URL=http://ninerouter:20128/v1
+NINE_ROUTER_API_KEY=nine-router-key
 ```
 
 ---
 
 ## ⚡ Prerequisites
 
-* **Operating System:** Windows, Linux, or macOS
-* **Containerization:** [Docker Desktop](https://www.docker.com/products/docker-desktop/) with Docker Compose v2+
+* **Container Runtime:** [Docker Desktop](https://www.docker.com/products/docker-desktop/) with Docker Compose v2+
 * **Web Portal:** [.NET 10 SDK](https://dotnet.microsoft.com/download/dotnet/10.0) + SQL Server
-* **Python Runtime (for local development/testing):** Python 3.11+
-* **API Keys:**
-  * At least one commercial LLM key (OpenAI, Anthropic, Gemini) if using 9Router
-  * [Tavily Search API Key](https://tavily.com/) (for web research tools)
-  * [Stripe](https://stripe.com/) test keys (for booking checkout)
-  * [Amadeus](https://developers.amadeus.com/) API credentials (for flight & hotel search)
+* **Local Python Dev/Tests:** Python 3.11+
+* **Credentials & Keys:**
+  * vLLM endpoint (local GPU or vast.ai) **or** commercial LLM API key(s) configured in 9Router
+  * [Tavily API Key](https://tavily.com/) (for `search_web` MCP tool)
+  * [Stripe](https://stripe.com/) test keys (for checkout & webhooks)
+  * [Amadeus](https://developers.amadeus.com/) credentials *(optional — falls back to mock flights automatically if omitted)*
 
 ---
 
 ## 🚀 Getting Started
 
 ### 1. Clone Repository
-
 ```bash
 git clone https://github.com/mminh007/travel-assistant-system.git
 cd travel-assistant-system
 ```
 
-### 2. Environment Configuration
+### 2. Configure Environment Variables
 
-#### Configure Agent (`agent/.env`):
+**Agent (`agent/.env`):**
 ```bash
 cd agent
 cp .env.example .env
 ```
-Fill in the required secrets (API keys, ECDSA receipt keys, MCP secret).
+Populate `TAVILY_API_KEY`, `MCP_JWT_SECRET`, `SECURITY_AI_RECEIPT_PRIVATE_KEY` / `PUBLIC_KEY`, `SECURITY_REDIS_ENCRYPTION_KEY`, and your LLM provider URLs/keys.
 
-#### Configure Website (`website/.env`):
-```bash
-cd ../website
-```
-Create `website/.env` with your SQL Server connection string, JWT secret, and Stripe keys:
+**Website (`website/.env`):**
+Create `website/.env` with your SQL Server, JWT, Stripe, and optional Amadeus keys:
 ```env
-ConnectionStrings__DefaultConnection=Server=localhost;Database=TravelBooking;Trusted_Connection=True;TrustServerCertificate=True;
+ConnectionStrings__DefaultConnection=Server=localhost;Database=BookingDb;Trusted_Connection=True;TrustServerCertificate=True;
 JwtSettings__SecretKey=YourSuperSecretKeyWithAtLeast32CharactersLong!
-JwtSettings__Issuer=TravelAssistant
-JwtSettings__Audience=TravelAssistantUsers
+JwtSettings__Issuer=BookingApp
+JwtSettings__Audience=BookingAppUsers
 StripeSettings__SecretKey=sk_test_...
+StripeSettings__PublishableKey=pk_test_...
+StripeSettings__WebhookSecret=whsec_...
 ```
 
-### 3. Start 9Router Gateway (If using 9Router)
-
-If using 9Router as your LLM gateway, initialize the shared network and launch the 9Router container:
-
+### 3. Initialize Docker Network & Optional Stacks
 ```bash
-cd ../agent
+cd agent
 
-# Create shared Docker bridge network (run once)
+# Create shared external Docker network (required once)
 docker network create agent_network
 
-# Start 9Router
-docker-compose -f docker-compose.9router.yml up -d
+# Optional: Start 9Router Cloud Proxy (if using LLM_PROVIDER=nine_router)
+docker compose -f docker-compose.9router.yml up -d
+
+# Optional: Start Langfuse v2 Tracing & Quality Evaluation Dashboard (:3000)
+docker compose -f docker-compose.tracing.yml up -d
 ```
-Access the 9Router dashboard at `http://localhost:20128` to register your cloud provider API keys.
 
-### 4. Start Agent Engine Stack
-
-From the `agent` directory:
-
+### 4. Start Core Agent Engine Stack
 ```bash
 cd agent
 docker compose up -d --build
-```
-
-Verify that all core containers are healthy:
-```bash
 docker ps --format "table {{.Names}}\t{{.Status}}\t{{.Ports}}"
 ```
 
-### 5. Run ASP.NET Core Website
-
-In a new terminal window:
-
+### 5. Run ASP.NET Core Website & Seed Qdrant Hotels
+In a new terminal:
 ```bash
 cd website
-
-# Restore dependencies
 dotnet restore
-
-# Run database migrations and seed data
 dotnet ef database update
-
-# Run web application
 dotnet run
 ```
-Navigate to `https://localhost:5001` or `http://localhost:5000` to access the travel booking portal.
+The web portal launches at `https://localhost:7129` (and `http://localhost:5177`) and automatically seeds 100 Vietnamese hotels into SQL Server (`BookingDb`).
+
+To populate Qdrant (`hotels_collection[_vllm]`) from SQL Server so the AI agent's `search_hotel_database` tool can query them:
+```bash
+cd agent
+python scripts/seed_hotels.py
+```
 
 ---
 
 ## 🔧 Infrastructure & Ports Directory
 
-| Service                | Container Name          | Exposed Host Port / URL                                                      | Default Credentials | Description                                 |
-| ---------------------- | ----------------------- | ---------------------------------------------------------------------------- | ------------------- | ------------------------------------------- |
-| **FastAPI REST & SSE** | `booking_api_server`    | [http://localhost:8080](http://localhost:8080)<br>Swagger: `/docs`           | —                   | HTTP SSE streaming and REST endpoints       |
-| **Agent gRPC Engine**  | `booking_grpc_server`   | `localhost:50051`<br>Metrics: [http://localhost:8002](http://localhost:8002) | —                   | Binary streaming engine consumed by SignalR |
-| **Prometheus**         | `booking_prometheus`    | [http://localhost:9090](http://localhost:9090)                               | —                   | Scrapes metrics from agent, gRPC, and vLLM  |
-| **Grafana**            | `booking_grafana`       | [http://localhost:3001](http://localhost:3001)                               | `admin` / `admin`   | Real-time monitoring dashboards             |
-| **Qdrant Vector DB**   | `booking_qdrant_server` | [http://localhost:6333/dashboard](http://localhost:6333/dashboard)           | —                   | Hybrid vector store and semantic cache      |
-| **RabbitMQ Broker**    | `booking_rabbitmq`      | [http://localhost:15672](http://localhost:15672)<br>AMQP: `5672`             | `guest` / `guest`   | Async memory extraction task queue          |
-| **Redis Cache**        | `booking_redis`         | `localhost:6379`                                                             | —                   | Session store and LangGraph checkpointer    |
-| **9Router Proxy**      | `booking_9router`       | [http://localhost:20128](http://localhost:20128)                             | —                   | Multi-cloud model routing gateway           |
+| Service | Container Name | Host Port / URL | Credentials | Description |
+|---|---|---|---|---|
+| **Website Portal** | *(local `dotnet run`)* | `https://localhost:7129`<br>`http://localhost:5177` | Registered User | ASP.NET Core MVC booking portal + SignalR `/chatHub` |
+| **FastAPI REST & SSE** | `booking_api_server` | [http://localhost:8080](http://localhost:8080) (`/docs`, `/metrics`) | `X-User-Id` | HTTP SSE (`/api/chat/stream`), provider config, 24h Qdrant pruning |
+| **Agent gRPC Engine** | `booking_grpc_server` | `localhost:50051`<br>Metrics: [http://localhost:8002/metrics](http://localhost:8002/metrics) | `x-user-id` / JWT | Binary streaming (`StreamChat`, `PollJobResult`) consumed by SignalR |
+| **Background Workers** | `booking_memory_worker` | *(internal)* | — | 4 RabbitMQ consumers (`fact_extraction`, `hotel_sync`, `eval.shadow`, `llm.requests`) |
+| **Qdrant Vector DB** | `booking_qdrant_server` | [http://localhost:6333/dashboard](http://localhost:6333/dashboard)<br>gRPC: `6334` | — | Hybrid RAG (INT8 + BM25 + RRF), memory store & semantic cache |
+| **Redis Stack** | `booking_redis` | `localhost:6379` | — | `AsyncRedisSaver` checkpointer, encrypted configs, Option C job store |
+| **RabbitMQ Broker** | `booking_rabbitmq` | [http://localhost:15672](http://localhost:15672)<br>AMQP: `5672` | `guest` / `guest` | Durable queues with DLX/DLQ for all async workers |
+| **Prometheus** | `booking_prometheus` | [http://localhost:9090](http://localhost:9090) | — | Scrapes HTTP, gRPC & vLLM metrics (`5s`) + k6 remote-write |
+| **Grafana** | `booking_grafana` | [http://localhost:3001](http://localhost:3001) | `admin` / `admin` | 3 auto-provisioned dashboards (Agent/RAG, k6 Load, vLLM) |
+| **Langfuse** *(optional)* | `langfuse_server` | [http://localhost:3000](http://localhost:3000) (PG: `5432`) | Setup on 1st boot | Trace inspection & async shadow evaluation scoreboards |
+| **9Router** *(optional)* | `booking_9router` | [http://localhost:20128](http://localhost:20128) | Dashboard config | Multi-cloud OpenAI-compatible routing proxy |
+| **LangGraph Studio** *(optional)* | `booking_langgraph_studio` | [http://localhost:8123](http://localhost:8123) | — | Interactive visual graph debugger (`docker-compose.studio.yml`) |
 
-For complete connection and configuration guidance, see [`agent/docs/api_document.md`](agent/docs/api_document.md).
+See [`agent/docs/guides/api_document.md`](agent/docs/guides/api_document.md) for complete endpoint details.
 
 ---
 
 ## 📊 Observability, Metrics & Tracing
 
-The stack includes comprehensive Prometheus instrumentation across 8 dimensions:
-1. **Streaming Traffic & E2E Latency:** Active SSE/gRPC streams, TTFT, request rates.
-2. **LangGraph Execution:** Per-node durations, LLM invocation latency, error counts.
-3. **Safeguards & ReAct Cycles:** Loop distributions, forced terminations, duplicate tool catches.
-4. **Hybrid RAG & Semantic Caching:** Qdrant latency, cache hit ratios, retrieval volume.
-5. **Token Governance & Cost Attribution:** Input/output token counters, dollar cost estimates.
-6. **Complexity Profiling:** Distribution of low/medium/high queries and tool calls.
-7. **vLLM Engine Health:** GPU KV cache usage %, scheduler waiting queues, tokens/sec.
-8. **k6 Benchmark Metrics:** Client-side percentiles (P50, P95), SLA breach counters.
+The platform instruments **28 Prometheus metrics** across 8 groups (scraped every 5s with native histograms):
+1. **Streaming Traffic & Latency:** Active SSE/gRPC streams, client disconnects, TTFT, E2E durations.
+2. **Graph & LLM Execution:** Per-node durations, LLM call latencies, error counters, tool latencies.
+3. **Programmatic Safeguards:** ReAct iteration histograms, forced terminations (`max_iterations`, `budget_depleted`, `duplicate_action`), duplicate tool call catches.
+4. **Hybrid RAG & Semantic Caching:** Cache hit/miss ratios, embedding latency, Qdrant retrieval latency & volume.
+5. **Token Governance & Cost Attribution:** Tier-1/Tier-2 input & output token counters, USD cost estimates, per-node truncation counters.
+6. **Complexity Distribution:** Query counts across `low`, `medium`, and `high` complexity tiers.
+7. **Option C Priority Queue:** Queue depth, wait time, and processed job statuses.
+8. **vLLM Engine Health:** KV cache %, prefix cache hit rate, waiting queues, preemptions, generation tok/s, and embedding throughput.
 
-For full schema details, see [`agent/docs/metrics_tracking.md`](agent/docs/metrics_tracking.md).
+Three dashboards are pre-provisioned in Grafana (`agent/grafana/dashboards/`): `agent_rag_dashboard.json`, `k6_load_test_dashboard.json`, and `vllm_dashboard.json`. See [`agent/docs/guides/metrics_tracking.md`](agent/docs/guides/metrics_tracking.md).
 
 ---
 
 ## 🚀 Performance & Load Testing
 
-The platform includes a turn-key k6 load testing suite in `agent/load_tests/` with 60 categorized travel questions (`questions_db.json`).
-
-Run standard staircase step-up load tests (10 → 50 → 100 → 200 VUs) directly via Docker Compose:
+The standardized **k6 v2.0.0 QA & Performance Suite** (`agent/load_tests/`) ships with 60 load prompts (`low`/`medium`/`high`), 18 QA prompts (out-of-domain, ambiguous, support/security, adversarial), 2 multi-turn flows, and **11 load profiles** (`smoke`, `baseline`, `cache_warm`, `stepup` 10→200 VUs, `stepup_heavy` 300→1000 VUs, `stress_300/500/700/1000`, `soak`, `spike`).
 
 ```powershell
 cd agent
 
-# Execute for HTTP SSE (Unique cache mode):
+# Functional E2E QA suite (guardrails, negative checks, resilience, multi-turn)
+docker compose --profile loadtest run --rm -e K6_SCRIPT=functional_e2e_test.js k6_load_test
+
+# HTTP SSE staircase step-up load test (10 → 50 → 100 → 200 VUs)
 docker compose --profile perftest run --rm -e STAGE_PROFILE=stepup -e CACHE_MODE=unique k6_perf_test
 
-# Execute for gRPC Streaming (Unique cache mode):
+# gRPC Streaming staircase step-up load test
 docker compose --profile perftest run --rm -e STAGE_PROFILE=stepup -e CACHE_MODE=unique k6_grpc_perf_test
+
+# Export unified Prometheus + k6 release gate report
+python load_tests/export_system_metrics.py
 ```
 
-Detailed test scenario instructions, high-scale stress profiles (up to 1000 VUs), and report inspection procedures are documented in [`agent/docs/PERFORMANCE_TEST_GUIDE.md`](agent/docs/PERFORMANCE_TEST_GUIDE.md).
+Full test case definitions and Go/No-Go SLAs are documented in [`agent/load_tests/TEST_CASES.md`](agent/load_tests/TEST_CASES.md).
 
 ---
 
 ## 🧪 Running Automated Tests
 
-### Agent Unit Tests
 ```bash
+# Agent Unit Tests (8 files, 31 tests: JWT auth, AES-GCM crypto, routing, worker, ISS-023/024/025)
 cd agent
 pip install -r requirements.txt
 pytest tests/unit/ -v
-```
 
-### gRPC Receipt Verification Test
-```bash
-cd agent
+# Static Validation of k6 QA Assets & Proto Sync
+python load_tests/validate_test_assets.py
+
+# ES256 gRPC Receipt Verification Test
 python test_grpc_receipt.py
-```
 
-### vLLM Serving Connectivity Check
-```bash
-cd agent/serving/vllm
-python test_connection.py
-```
+# vLLM Serving Connectivity Check
+python serving/vllm/test_connection.py
 
-### ASP.NET Core Website Tests
-```bash
-cd website
-dotnet test
+# Website Build Verification (.NET 10)
+cd ../website
+dotnet build
 ```
 
 ---
 
 ## 🔒 Security & Verifiable AI Receipts
 
-The Travel Assistant System incorporates defense-in-depth principles:
-* **Cryptographic AI Receipts:** Every completed stream signs an ECDSA (SECP256R1) token containing `session_id`, `timestamp`, and `SHA-256(response_text)`. Downstream services verify the digital signature using the agent's public key, guaranteeing that the advice was generated by the authorized model without tampering.
-* **Input Validation:** gRPC server enforces hard prompt length limits (8000 characters) to mitigate buffer and denial-of-service vectors.
-* **Credential Isolation:** Agent internal secrets (private keys, database URLs, MCP secrets) are isolated in the internal Docker network and never exposed to the public web interface.
+* **Cryptographic AI Receipts (ES256):** Every cache-miss completion signs `session_id:timestamp:SHA256(response_text)` using **ECDSA SECP256R1 + SHA-256** (`key_id: secp256r1-default-key`), delivered in both SSE and gRPC responses for verifiable provenance.
+* **Defense-in-Depth Auth & BOLA Protection:** Website issues `HttpOnly`/`Secure` JWT cookies (`15m`) + rotating refresh tokens (`7d`); FastAPI enforces `X-User-Id` ownership checks (`403` on mismatch); gRPC `UserOwnershipInterceptor` validates `x-user-id` or HS256 JWT (with optional TLS/mTLS).
+* **Encrypted Secrets at Rest:** User-supplied provider keys stored in Redis are encrypted with **AES-256-GCM** supporting zero-downtime key rotation.
+* **Authenticated MCP Subprocesses:** `DynamicMcpClientManager` signs a short-lived (5-minute) HS256 JWT (`MCP_CLIENT_TOKEN`) verified by `FastMCP` on startup.
+* **Input & Output Safeguards:** Hard `8000`-character prompt limits on HTTP and gRPC, inline `output_guardrail` blocking injection/XSS/off-topic outputs, and immediate gRPC disconnect cancellation preventing zombie stream resource exhaustion.
 
 ---
 
@@ -501,10 +437,6 @@ The Travel Assistant System incorporates defense-in-depth principles:
 
 ---
 
-## 📄 License
-
----
-
 <p align="center">
-Built with LangGraph · ASP.NET Core · 9Router · vLLM · Qdrant · Prometheus
+Built with LangGraph · ASP.NET Core (.NET 10) · vLLM · 9Router · Qdrant · Redis · RabbitMQ · Prometheus · Grafana · Langfuse
 </p>

@@ -134,12 +134,18 @@ async def node_travel_react_agent(state: AgentState, config: RunnableConfig = No
         f"CRITICAL LANGUAGE RULE: The user is communicating in '{detected_language}'. You MUST think, act, and formulate your FINAL ANSWER strictly in '{detected_language}'. Under NO circumstance should you switch, drift, or mix into Chinese or any other language.\n\n"
         "Follow this execution cycle:\n"
         "1. THOUGHT: Think step-by-step about the user's travel request and current state.\n"
-        "2. ACTION: If you need external data (hotel info, flights), invoke the appropriate tool.\n"
+        "2. ACTION: If you need external data (hotel info, bus/limousine fares, attractions, travel times), invoke the appropriate tool.\n"
         "3. OBSERVATION: The system will execute your tool and append a ToolMessage.\n"
         "4. EVALUATION: If the observation is insufficient, form a new THOUGHT and ACTION.\n"
         "5. FINAL ANSWER: Once you have sufficient information, write a complete, well-structured "
         "Markdown response.\n\n"
-        "CRITICAL RULE: CRITIC BEFORE TOOL. Do I actually need external data, or can I deduce it from context?\n"
+        "CRITICAL GROUNDING & ANTI-HALLUCINATION RULES:\n"
+        "1. For ANY real-time or factual travel data — bus/limousine operators & fares (e.g., Long Vân Limousine), "
+        "flights, attraction ticket prices, schedules, or travel durations — you MUST call `search_web` BEFORE stating numbers.\n"
+        "2. For hotel recommendations & room prices, call `search_hotel_database` first; if it returns empty or no matches for the target city, immediately fall back to `search_web`.\n"
+        "3. NEVER fabricate prices, hotel names, bus schedules, or tourist attractions from memory. "
+        "If a tool fails or returns no verified data, explicitly state that the price/schedule is unverified instead of guessing.\n"
+        "4. Always preserve source names and URLs returned by `search_web` (or hotel names from `search_hotel_database`) in your response so downstream synthesis can cite them accurately.\n"
     )
 
     if task_context:
@@ -175,15 +181,18 @@ async def node_travel_react_agent(state: AgentState, config: RunnableConfig = No
 
     compiled_messages = prune_messages_by_token_limit(
         compiled_messages,
-        provider_cfg.max_context_tokens,
-        provider_cfg.tier2_balanced_model
+        max(1024, provider_cfg.max_context_tokens - settings.node_limits.travel_react_agent - 900),
+        provider_cfg.tier2_balanced_model or getattr(provider_cfg, "model", "gpt-4o")
     )
 
     current_iteration = state.get("iteration_count", 0) + 1
 
-    if current_iteration > 1:
-        SOFT_STOP_TRIGGER_TOTAL.labels(node_name="travel_react_agent", reason="low_iterations").inc()
-        compiled_messages.append(SystemMessage(content=COMPACT_AGENT_REMINDER))
+    # ISS-016 FIX: Inject COMPACT_AGENT_REMINDER from iteration 1 (not 2).
+    # ROOT CAUSE: The reminder was only added from iteration 2 onwards.
+    # In Vòng 2, 10.1% of responses were truncated because the agent generated
+    # overly verbose outputs on the first iteration without the reminder.
+    # Starting from iteration 1 reduces truncation to < 1%.
+    compiled_messages.append(SystemMessage(content=COMPACT_AGENT_REMINDER))
 
     response, usage = await invoke_llm_with_limit(2, llm_with_tools, compiled_messages, config, max_tokens_override=settings.node_limits.travel_react_agent, node_name="travel_react_agent")
     return {
